@@ -30,6 +30,11 @@ training = [
     "transformers>=4.44",
     "trl>=0.10",
 ]
+setfit = [
+    "datasets>=2.20",
+    "sentence-transformers>=3.0",
+    "setfit>=1.0",
+]
 
 [project.scripts]
 olive-oil = "olive_oil.cli:entrypoint"

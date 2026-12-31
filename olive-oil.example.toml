@@ -58,6 +58,15 @@ min_similarity = 0.1
 bank_path = ""                          # Default: <storage.data_dir>/private/fewshot_bank.json
 prompt_bundle_path = ""                 # Optional DSPy prompt/exemplar bundle JSON
 
+[setfit]
+enabled = true
+model_path = ""                         # Optional trained SetFit auxiliary risk artifact JSON
+embedding_model = "qwen3-embedding:0.6b"
+sentence_transformer_model = "sentence-transformers/all-MiniLM-L6-v2"
+borderline_low = 0.35                   # Lower bound of borderline hold-probability audit band
+borderline_high = 0.65                  # Upper bound of borderline hold-probability audit band
+calibration_weight = 0.35               # Blend weight for auxiliary confidence calibration
+
 [training]
 provider = "aws"                        # "aws" | "gcp" | "azure" | "local"
 instance_type = "g6.xlarge"             # User-customizable cloud VM

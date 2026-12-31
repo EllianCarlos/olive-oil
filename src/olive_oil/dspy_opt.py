@@ -81,6 +81,7 @@ class DSPyPromptBundle(BaseModel):
     optimized_instructions: str
     exemplars: list[FewShotExemplar] = Field(default_factory=list)
     bank_path: str | None = None
+    setfit_artifact_path: str | None = None
     train_source_ids: list[str] = Field(default_factory=list)
     train_sample_count: int = Field(default=0, ge=0)
     train_score: float = Field(default=0.0, ge=0.0, le=1.0)

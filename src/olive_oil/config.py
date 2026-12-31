@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 DAY1_CANDIDATE_MODELS: tuple[str, ...] = (
     "atla/selene-mini",
@@ -125,6 +125,27 @@ class FewShotConfig(BaseModel):
     prompt_bundle_path: str = ""
 
 
+class SetFitConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    model_path: str = ""
+    embedding_model: str = "qwen3-embedding:0.6b"
+    sentence_transformer_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    borderline_low: float = Field(default=0.35, ge=0.0, le=1.0)
+    borderline_high: float = Field(default=0.65, ge=0.0, le=1.0)
+    calibration_weight: float = Field(default=0.35, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _validate_borderline_band(self) -> SetFitConfig:
+        if self.borderline_low > self.borderline_high:
+            raise ValueError(
+                f"setfit.borderline_low ({self.borderline_low}) must be <= "
+                f"setfit.borderline_high ({self.borderline_high})"
+            )
+        return self
+
+
 class TrainingConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -156,6 +177,7 @@ class OliveOilConfig(BaseModel):
     verifier: VerifierConfig = Field(default_factory=VerifierConfig)
     signals: SignalsConfig = Field(default_factory=SignalsConfig)
     fewshot: FewShotConfig = Field(default_factory=FewShotConfig)
+    setfit: SetFitConfig = Field(default_factory=SetFitConfig)
     training: TrainingConfig = Field(default_factory=TrainingConfig)
     benchmark: BenchmarkConfig = Field(default_factory=BenchmarkConfig)
     repos: dict[str, dict[str, Any]] = Field(default_factory=dict)
@@ -188,6 +210,9 @@ _ENV_ALIASES: dict[str, tuple[str, ...]] = {
     "OLIVE_OIL_FEWSHOT_EMBEDDING_MODEL": ("fewshot", "embedding_model"),
     "OLIVE_OIL_FEWSHOT_BANK_PATH": ("fewshot", "bank_path"),
     "OLIVE_OIL_FEWSHOT_PROMPT_BUNDLE_PATH": ("fewshot", "prompt_bundle_path"),
+    "OLIVE_OIL_SETFIT_ENABLED": ("setfit", "enabled"),
+    "OLIVE_OIL_SETFIT_MODEL_PATH": ("setfit", "model_path"),
+    "OLIVE_OIL_SETFIT_EMBEDDING_MODEL": ("setfit", "embedding_model"),
 }
 
 

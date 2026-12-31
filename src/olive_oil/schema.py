@@ -167,6 +167,20 @@ class TokenUsage(BaseModel):
     output: int = Field(default=0, ge=0)
 
 
+class AuxiliaryRiskSummary(BaseModel):
+    """Advisory confidence-calibration and audit-flag metadata from an auxiliary scorer."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scorer: str
+    hold_probability: float = Field(ge=0.0, le=1.0)
+    raw_judge_confidence: float = Field(ge=0.0, le=1.0)
+    calibrated_confidence: float = Field(ge=0.0, le=1.0)
+    borderline: bool = False
+    audit_recommended: bool = False
+    audit_reason: str | None = None
+
+
 class CheckResponse(BaseModel):
     """Service-agnostic v1 merge-check response contract."""
 
@@ -183,6 +197,8 @@ class CheckResponse(BaseModel):
     tokens: TokenUsage
     cost_microusd: int = Field(default=0, ge=0)
     fallback_applied: str | None = None
+    audit_flag: bool = False
+    auxiliary_risk: AuxiliaryRiskSummary | None = None
 
     @model_validator(mode="after")
     def _validate_decision_invariants(self) -> CheckResponse:

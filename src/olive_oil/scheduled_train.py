@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from olive_oil.adapters import JsonlFeedbackAdapter, PizzaDeliveryAdapter
 from olive_oil.adapters.base import OutcomeKind
 from olive_oil.config import OliveOilConfig
-from olive_oil.dspy_opt import DSPyOptimizeOptions, run_optimize_dspy
+from olive_oil.dspy_opt import DSPyOptimizeOptions, run_optimize_dspy, save_prompt_bundle
 from olive_oil.eval_suite import EvalRunOptions, run_eval_command
 from olive_oil.fewshot import Embedder
 from olive_oil.replay import (
@@ -37,6 +37,7 @@ from olive_oil.replay import (
     load_replay_buffer,
     replay_buffer_path,
 )
+from olive_oil.setfit_scorer import SetFitBackend, SetFitTrainOptions, run_train_setfit
 
 __all__ = [
     "COLD_START_MAX_SAMPLES",
@@ -76,6 +77,7 @@ class TierHookResult(BaseModel):
     artifact_dir: str
     bundle_path: str | None = None
     bank_path: str | None = None
+    setfit_model_path: str | None = None
     details: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -92,6 +94,7 @@ class ShadowStagingManifest(BaseModel):
     base_model: str
     bundle_path: str | None = None
     bank_path: str | None = None
+    setfit_model_path: str | None = None
     eval_report_json: str
     eval_report_md: str
     auto_promoted: Literal[False] = False
@@ -115,6 +118,7 @@ class ScheduledTrainReport(BaseModel):
     candidate: str | None = None
     bundle_path: str | None = None
     bank_path: str | None = None
+    setfit_model_path: str | None = None
     eval_report_json: str | None = None
     eval_report_md: str | None = None
     eval_passed: bool | None = None
@@ -138,6 +142,7 @@ class ScheduledTrainOptions:
     public_frozen_dir: Path | None = None
     private_frozen_dir: Path | None = None
     dspy_backend: Literal["auto", "dspy", "local"] = "auto"
+    setfit_backend: SetFitBackend = "auto"
     max_exemplars: int = 6
     offline: bool = False
     cold_start_max_samples: int = COLD_START_MAX_SAMPLES
@@ -232,13 +237,25 @@ def _stage_passing_candidate(
     candidate_label: str,
     bundle_path: str | None,
     bank_path: str | None,
+    setfit_model_path: str | None,
     eval_report_json: Path,
     eval_report_md: Path,
 ) -> Path:
-    if bundle_path is not None:
+    if bundle_path is not None and setfit_model_path is not None:
+        hint = (
+            "Inspect shadow disagreements, then manually set "
+            f'fewshot.prompt_bundle_path = "{bundle_path}" and '
+            f'setfit.model_path = "{setfit_model_path}" in olive-oil.toml to promote.'
+        )
+    elif bundle_path is not None:
         hint = (
             "Inspect shadow disagreements, then manually set "
             f'fewshot.prompt_bundle_path = "{bundle_path}" in olive-oil.toml to promote.'
+        )
+    elif setfit_model_path is not None:
+        hint = (
+            "Inspect shadow disagreements, then manually set "
+            f'setfit.model_path = "{setfit_model_path}" in olive-oil.toml to promote.'
         )
     else:
         hint = (
@@ -256,6 +273,7 @@ def _stage_passing_candidate(
         base_model=config.inference.model,
         bundle_path=bundle_path,
         bank_path=bank_path,
+        setfit_model_path=setfit_model_path,
         eval_report_json=str(eval_report_json),
         eval_report_md=str(eval_report_md),
         auto_promoted=False,
@@ -296,6 +314,7 @@ def run_scheduled_train(
     candidate_label: str
     bundle_path: str | None = None
     bank_path: str | None = None
+    setfit_model_path: str | None = None
 
     if tier == "cold_start":
         opt_result = run_optimize_dspy(
@@ -329,11 +348,8 @@ def run_scheduled_train(
             candidate_label = hook_res.candidate_ref
             bundle_path = hook_res.bundle_path
             bank_path = hook_res.bank_path
+            setfit_model_path = hook_res.setfit_model_path
         else:
-            notes.append(
-                "SetFit auxiliary risk scorer hook not registered (Ticket #12); "
-                "continuing with DSPy + few-shot optimization."
-            )
             opt_result = run_optimize_dspy(
                 config,
                 DSPyOptimizeOptions(
@@ -349,12 +365,43 @@ def run_scheduled_train(
                 embedder=embedder,
                 http_client=http_client,
             )
+            setfit_result = run_train_setfit(
+                config,
+                SetFitTrainOptions(
+                    replay_buffer_path=target_buffer,
+                    backend=options.setfit_backend,
+                    offline=options.offline,
+                    public_frozen_dir=options.public_frozen_dir,
+                    private_frozen_dir=options.private_frozen_dir,
+                    seed=options.seed,
+                ),
+                entries=entries,
+                embedder=embedder,
+                http_client=http_client,
+            )
+            linked_bundle = opt_result.bundle.model_copy(
+                update={
+                    "setfit_artifact_path": setfit_result.artifact_path,
+                    "metadata": {
+                        **opt_result.bundle.metadata,
+                        "setfit_run_id": setfit_result.run_id,
+                        "setfit_backend": setfit_result.artifact.backend,
+                    },
+                }
+            )
+            save_prompt_bundle(linked_bundle, Path(opt_result.bundle_path))
+
             run_id = opt_result.run_id
             run_dir = Path(opt_result.run_dir)
             candidate_ref = opt_result.bundle_path
             candidate_label = opt_result.run_id
             bundle_path = opt_result.bundle_path
             bank_path = opt_result.bank_path
+            setfit_model_path = setfit_result.artifact_path
+            notes.append(
+                f"Mid-volume tier trained DSPy ({opt_result.run_id}) and SetFit auxiliary "
+                f"risk scorer ({setfit_result.run_id}, backend={setfit_result.artifact.backend})."
+            )
 
     else:  # tier == "full_replay_lora"
         if lora_hook is None:
@@ -380,6 +427,7 @@ def run_scheduled_train(
         candidate_label = hook_res.candidate_ref
         bundle_path = hook_res.bundle_path
         bank_path = hook_res.bank_path
+        setfit_model_path = hook_res.setfit_model_path
 
     # Gate candidate through `olive-oil eval` on the immutable frozen validation suite.
     eval_dir = (run_dir / "eval").resolve()
@@ -398,6 +446,7 @@ def run_scheduled_train(
             output_dir=eval_dir,
             output_json=eval_json,
             output_md=eval_md,
+            setfit_model=setfit_model_path,
         ),
         stdout=eval_stdout,
         stderr=eval_stderr,
@@ -425,6 +474,7 @@ def run_scheduled_train(
             candidate_label=candidate_label,
             bundle_path=bundle_path,
             bank_path=bank_path,
+            setfit_model_path=setfit_model_path,
             eval_report_json=eval_json,
             eval_report_md=eval_md,
         )
@@ -453,6 +503,7 @@ def run_scheduled_train(
         candidate=candidate_label,
         bundle_path=bundle_path,
         bank_path=bank_path,
+        setfit_model_path=setfit_model_path,
         eval_report_json=str(eval_json),
         eval_report_md=str(eval_md),
         eval_passed=eval_passed,
@@ -482,6 +533,8 @@ def format_scheduled_train_report(report: ScheduledTrainReport) -> str:
         lines.append(f"- bundle_path:        {report.bundle_path}")
     if report.bank_path:
         lines.append(f"- bank_path:          {report.bank_path}")
+    if report.setfit_model_path:
+        lines.append(f"- setfit_model_path:  {report.setfit_model_path}")
     if report.eval_report_json:
         gate_str = "PASS" if report.eval_passed else f"FAIL ({', '.join(report.failed_gates)})"
         lines.append(f"- frozen_eval_gate:   {gate_str}")

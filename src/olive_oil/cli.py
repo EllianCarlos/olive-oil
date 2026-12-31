@@ -60,6 +60,11 @@ from olive_oil.scheduled_train import (
 )
 from olive_oil.schema import CheckRequest
 from olive_oil.server import serve
+from olive_oil.setfit_scorer import (
+    MissingSetFitDependencyError,
+    SetFitBackend,
+    SetFitTrainingError,
+)
 from olive_oil.shadow import (
     format_shadow_report,
     load_shadow_records,
@@ -180,6 +185,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--require-public-coverage",
         action="store_true",
         help="Require all 5 canonical hold reasons, prompt-injection holds, and hard negatives.",
+    )
+    eval_parser.add_argument(
+        "--setfit-model",
+        default=None,
+        help="Optional trained SetFit artifact path to attach during evaluation.",
     )
 
     benchmark_parser = subparsers.add_parser(
@@ -621,6 +631,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="DSPy optimizer backend for cold-start/mid runs (default: auto).",
     )
     sched_parser.add_argument(
+        "--setfit-backend",
+        choices=("auto", "setfit", "local-cpu"),
+        default="auto",
+        help="SetFit auxiliary risk scorer backend for mid-volume runs (default: auto).",
+    )
+    sched_parser.add_argument(
         "--max-exemplars",
         type=int,
         default=6,
@@ -799,6 +815,7 @@ def main(
             output_md=args.output_md,
             validate_only=args.validate_only,
             require_public_coverage=args.require_public_coverage,
+            setfit_model=args.setfit_model,
         )
         return run_eval_command(config, options, stdout=out_stream, stderr=err_stream)
 
@@ -1026,6 +1043,7 @@ def main(
             public_frozen_dir=args.public_frozen_dir,
             private_frozen_dir=args.private_frozen_dir,
             dspy_backend=cast(Literal["auto", "dspy", "local"], args.backend),
+            setfit_backend=cast(SetFitBackend, args.setfit_backend),
             max_exemplars=args.max_exemplars,
             offline=args.offline,
             seed=args.seed,
@@ -1035,11 +1053,12 @@ def main(
         except FrozenLeakageError as exc:
             err_stream.write(f"frozen leakage guard failed: {exc}\n")
             return 3
-        except MissingDSPyDependencyError as exc:
-            err_stream.write(f"missing dspy dependency: {exc}\n")
+        except (MissingDSPyDependencyError, MissingSetFitDependencyError) as exc:
+            err_stream.write(f"missing optional training dependency: {exc}\n")
             return 5
         except (
             ScheduledTrainError,
+            SetFitTrainingError,
             FileNotFoundError,
             ValueError,
             ValidationError,
