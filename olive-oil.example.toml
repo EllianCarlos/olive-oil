@@ -49,6 +49,15 @@ extra_refs = []                         # User-defined extra credential file pat
 enabled = true
 exclude_patterns = ["sk_test_fake", "EXAMPLE", "netlify.*qr"]
 
+[fewshot]
+enabled = true
+embedding_model = "qwen3-embedding:0.6b"
+top_k = 3
+max_tokens = 350
+min_similarity = 0.1
+bank_path = ""                          # Default: <storage.data_dir>/private/fewshot_bank.json
+prompt_bundle_path = ""                 # Optional DSPy prompt/exemplar bundle JSON
+
 [training]
 provider = "aws"                        # "aws" | "gcp" | "azure" | "local"
 instance_type = "g6.xlarge"             # User-customizable cloud VM
