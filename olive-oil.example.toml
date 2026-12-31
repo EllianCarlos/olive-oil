@@ -68,6 +68,11 @@ min_real_samples_for_lora = 200
 hf_repo = "EllianCarlos/olive-oil-merge-check"
 hf_private = true                       # Private by default when trained on private ledger data
 
+[early_exit]
+enabled = false                         # Strictly disabled by default; opt-in only
+max_hold_probability = 0.02             # Short-circuit to merge only if 0 signals and P(hold) < 0.02
+model_path = ""                         # Optional path to trained router JSON model
+
 [benchmark]
 # Candidate pre-trained local Ollama models evaluated by `olive-oil benchmark`
 candidates = [
