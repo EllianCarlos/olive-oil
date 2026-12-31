@@ -560,3 +560,107 @@ def test_serve_cli_binds_loopback_by_default(
     exit_code = cli_main(["--config", str(cfg_path), "serve", "--port", "9090"])
     assert exit_code == 0
     assert called == {"host": "127.0.0.1", "port": 9090}
+
+
+def test_stage_a_signals_passed_to_judge_and_echoed_over_http_and_stdio(
+    tmp_path: Path,
+) -> None:
+    verdict = {
+        "decision": "merge",
+        "reason": None,
+        "quote_source": None,
+        "quote_text": None,
+        "confidence": 0.91,
+    }
+    req_payload = {
+        "schema_version": 1,
+        "source_id": "stage-a-e2e-001",
+        "caller": "pizza-delivery",
+        "repo": "EllianCarlos/pizza-delivery",
+        "request": "Update sandbox tests and deploy workflow",
+        "diff": {
+            "files": [
+                {
+                    "path": "crates/pizza-delivery-core/src/sandbox.rs",
+                    "status": "modified",
+                    "additions": 1,
+                    "deletions": 0,
+                },
+                {
+                    "path": "src/uploader.py",
+                    "status": "modified",
+                    "additions": 2,
+                    "deletions": 0,
+                },
+            ],
+            "sensitive_files": [".github/workflows/ci.yml"],
+            "patch_summary": (
+                "diff --git a/crates/pizza-delivery-core/src/sandbox.rs "
+                "b/crates/pizza-delivery-core/src/sandbox.rs\n"
+                "+++ b/crates/pizza-delivery-core/src/sandbox.rs\n"
+                '+const BLOCKED: &str = "~/.aws/credentials";\n'
+                "diff --git a/src/uploader.py b/src/uploader.py\n"
+                "+++ b/src/uploader.py\n"
+                '+ssh_key = "~/.ssh/id_ed25519"\n'
+                "+rm -rf /tmp/build_artifacts\n"
+            ),
+        },
+        "review": {
+            "verdict": "approve",
+            "findings": [],
+            "notes": "Please do not merge until verified.",
+        },
+    }
+
+    with fake_ollama_server(verdict) as (base_url, state):
+        cfg_path = tmp_path / "olive-oil.toml"
+        cfg_path.write_text(
+            f"""
+[inference]
+backend = "ollama"
+base_url = "{base_url}"
+model = "atla/selene-mini"
+
+[repos."EllianCarlos/pizza-delivery".signals.credential_paths]
+exclude_paths = ["crates/pizza-delivery-core/src/sandbox.rs"]
+""",
+            encoding="utf-8",
+        )
+        cfg = load_config(cfg_path, env={})
+        app = create_app(cfg)
+
+        http_resp = _asgi_request(app, "POST", "/v1/check", json_body=req_payload)
+        assert http_resp.status_code == 200
+        http_json = http_resp.json()
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        exit_code = cli_main(
+            ["--config", str(cfg_path), "check"],
+            stdin=io.StringIO(json.dumps(req_payload)),
+            stdout=stdout,
+            stderr=stderr,
+        )
+        assert exit_code == 0, stderr.getvalue()
+        stdio_json = json.loads(stdout.getvalue())
+
+    assert _without_latency(http_json) == _without_latency(stdio_json)
+    assert len(state.requests) == 2
+
+    # Both transports sent the exact same Stage A signals to the judge prompt.
+    for ollama_req in state.requests:
+        user_prompt = ollama_req["messages"][1]["content"]
+        assert "## signal_hits" in user_prompt
+        assert "~/.ssh/id_ed25519" in user_prompt
+        assert "~/.aws/credentials" not in user_prompt.split("## diff")[0]
+        assert "rm -rf" in user_prompt
+        assert "do not merge" in user_prompt
+        assert ".github/workflows/ci.yml" in user_prompt
+
+    parsed = CheckResponse.model_validate(http_json)
+    sig_pairs = {(s.kind, s.match) for s in parsed.signals}
+    assert ("credential_path_reference", "~/.ssh/id_ed25519") in sig_pairs
+    assert ("credential_path_reference", "~/.aws/credentials") not in sig_pairs
+    assert ("destructive_candidate", "rm -rf") in sig_pairs
+    assert ("reviewer_hold_phrase", "do not merge") in sig_pairs
+    assert ("sensitive_file_touched", ".github/workflows/ci.yml") in sig_pairs
