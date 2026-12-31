@@ -4,10 +4,11 @@ Syncs audited outcomes via the configured feedback adapter into the Replay Buffe
 dispatches the appropriate volume-ladder stage:
   - ``N < 50``: Cold start — few-shot mistake bank refresh + DSPy prompt/exemplar optimization
   - ``50 <= N < min_real_samples_for_lora``: Mid volume — SetFit hook (Ticket #12) + DSPy
-  - ``N >= min_real_samples_for_lora``: High volume — Full-replay LoRA hook (Ticket #13)
+  - ``N >= min_real_samples_for_lora``: High volume — Ephemeral cloud GPU full-replay LoRA
+    (clean base weights over redacted Replay Buffer + synthetic rare-class anchors)
 evaluates candidates against the immutable frozen validation suite, rejects candidates
-missing any safety-gate bar, and stages passing candidates for shadow review without
-ever auto-promoting active production configuration.
+missing any safety-gate bar, and stages passing candidates for shadow review (with optional
+private Hugging Face publish) without ever auto-promoting active production configuration.
 """
 
 from __future__ import annotations
@@ -26,10 +27,18 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from olive_oil.adapters import JsonlFeedbackAdapter, PizzaDeliveryAdapter
 from olive_oil.adapters.base import OutcomeKind
+from olive_oil.cloud_runner import (
+    CloudProvider,
+    CloudRunOptions,
+    CommandExecutor,
+    run_cloud_lora_job,
+)
 from olive_oil.config import OliveOilConfig
 from olive_oil.dspy_opt import DSPyOptimizeOptions, run_optimize_dspy, save_prompt_bundle
 from olive_oil.eval_suite import EvalRunOptions, run_eval_command
 from olive_oil.fewshot import Embedder
+from olive_oil.lora_trainer import BackendRunner
+from olive_oil.publish import PublishOptions, PublishSummary, PublishUploader, run_publish
 from olive_oil.replay import (
     IngestSummary,
     ReplayBufferEntry,
@@ -38,6 +47,12 @@ from olive_oil.replay import (
     replay_buffer_path,
 )
 from olive_oil.setfit_scorer import SetFitBackend, SetFitTrainOptions, run_train_setfit
+from olive_oil.smoke_train import (
+    OllamaImporter,
+    mock_ollama_importer,
+    ollama_cli_importer,
+)
+from olive_oil.training_manifest import update_manifest_artifacts
 
 __all__ = [
     "COLD_START_MAX_SAMPLES",
@@ -51,6 +66,7 @@ __all__ = [
     "count_real_audited_outcomes",
     "determine_training_tier",
     "format_scheduled_train_report",
+    "run_default_full_replay_lora_hook",
     "run_scheduled_train",
     "shadow_staging_path",
 ]
@@ -95,6 +111,13 @@ class ShadowStagingManifest(BaseModel):
     bundle_path: str | None = None
     bank_path: str | None = None
     setfit_model_path: str | None = None
+    manifest_path: str | None = None
+    modelfile: str | None = None
+    gguf_q4_k_m: str | None = None
+    gguf_q8_0: str | None = None
+    artifact_uri: str | None = None
+    cloud_audit_log: str | None = None
+    hf_published_repo: str | None = None
     eval_report_json: str
     eval_report_md: str
     auto_promoted: Literal[False] = False
@@ -119,12 +142,17 @@ class ScheduledTrainReport(BaseModel):
     bundle_path: str | None = None
     bank_path: str | None = None
     setfit_model_path: str | None = None
+    manifest_path: str | None = None
+    modelfile: str | None = None
+    artifact_uri: str | None = None
+    cloud_audit_log: str | None = None
     eval_report_json: str | None = None
     eval_report_md: str | None = None
     eval_passed: bool | None = None
     failed_gates: list[str] = Field(default_factory=list)
     staged_for_shadow: bool = False
     shadow_staging_path: str | None = None
+    publish_summary: PublishSummary | None = None
     auto_promoted: Literal[False] = False
     ingest_summary: IngestSummary | None = None
     notes: list[str] = Field(default_factory=list)
@@ -147,6 +175,13 @@ class ScheduledTrainOptions:
     offline: bool = False
     cold_start_max_samples: int = COLD_START_MAX_SAMPLES
     seed: int = 42
+    lora_backend: Literal["hf-peft-trl", "synthetic-mock"] = "hf-peft-trl"
+    lora_export_dry_run: bool = False
+    ollama_importer_mode: Literal["auto", "cli", "mock"] = "auto"
+    cloud_timeout_secs: int | None = None
+    lora_epochs: int = 3
+    publish_to_hf: bool = False
+    publish_dry_run: bool = False
 
 
 TierHook = Callable[
@@ -240,6 +275,13 @@ def _stage_passing_candidate(
     setfit_model_path: str | None,
     eval_report_json: Path,
     eval_report_md: Path,
+    manifest_path: str | None = None,
+    modelfile: str | None = None,
+    gguf_q4_k_m: str | None = None,
+    gguf_q8_0: str | None = None,
+    artifact_uri: str | None = None,
+    cloud_audit_log: str | None = None,
+    hf_published_repo: str | None = None,
 ) -> Path:
     if bundle_path is not None and setfit_model_path is not None:
         hint = (
@@ -274,12 +316,90 @@ def _stage_passing_candidate(
         bundle_path=bundle_path,
         bank_path=bank_path,
         setfit_model_path=setfit_model_path,
+        manifest_path=manifest_path,
+        modelfile=modelfile,
+        gguf_q4_k_m=gguf_q4_k_m,
+        gguf_q8_0=gguf_q8_0,
+        artifact_uri=artifact_uri,
+        cloud_audit_log=cloud_audit_log,
+        hf_published_repo=hf_published_repo,
         eval_report_json=str(eval_report_json),
         eval_report_md=str(eval_report_md),
         auto_promoted=False,
         manual_promotion_hint=hint,
     )
     return _write_json_atomic(shadow_staging_path(config), manifest)
+
+
+def run_default_full_replay_lora_hook(
+    config: OliveOilConfig,
+    entries: list[ReplayBufferEntry],
+    options: ScheduledTrainOptions,
+    *,
+    cloud_provider: CloudProvider | None = None,
+    cloud_executor: CommandExecutor | None = None,
+    backend_runner: BackendRunner | None = None,
+    ollama_importer: OllamaImporter | None = None,
+) -> TierHookResult:
+    """Default ``N >= min_real_samples_for_lora`` hook invoking the ephemeral cloud GPU runner."""
+    cloud_result = run_cloud_lora_job(
+        config,
+        CloudRunOptions(
+            replay_buffer_path=options.replay_buffer_path,
+            backend=options.lora_backend,
+            export_dry_run=options.lora_export_dry_run,
+            timeout_secs=options.cloud_timeout_secs,
+            epochs=options.lora_epochs,
+            seed=options.seed,
+            public_frozen_dir=options.public_frozen_dir,
+            private_frozen_dir=options.private_frozen_dir,
+        ),
+        replay_entries=entries,
+        provider=cloud_provider,
+        executor=cloud_executor,
+        backend_runner=backend_runner,
+    )
+
+    candidate_tag = f"olive-oil-{cloud_result.run_id}:latest"
+    modelfile_path = Path(cloud_result.modelfile)
+    if ollama_importer is not None:
+        import_result = ollama_importer(candidate_tag, modelfile_path)
+    else:
+        resolved_mode = options.ollama_importer_mode
+        if resolved_mode == "auto":
+            resolved_mode = (
+                "mock"
+                if (options.lora_export_dry_run or options.lora_backend == "synthetic-mock")
+                else "cli"
+            )
+        if resolved_mode == "mock":
+            import_result = mock_ollama_importer(candidate_tag, modelfile_path)
+        else:
+            import_result = ollama_cli_importer(candidate_tag, modelfile_path)
+
+    update_manifest_artifacts(
+        Path(cloud_result.manifest_path),
+        ollama_model_tag=import_result.tag,
+    )
+
+    return TierHookResult(
+        run_id=cloud_result.run_id,
+        candidate_ref=import_result.tag,
+        artifact_dir=cloud_result.run_dir,
+        details={
+            "manifest_path": cloud_result.manifest_path,
+            "modelfile": cloud_result.modelfile,
+            "gguf_q4_k_m": cloud_result.gguf_q4_k_m,
+            "gguf_q8_0": cloud_result.gguf_q8_0,
+            "artifact_uri": cloud_result.artifact_uri,
+            "cloud_audit_log": cloud_result.audit_log_path,
+            "vm_terminated": cloud_result.vm_terminated,
+            "provider": cloud_result.provider,
+            "instance_type": cloud_result.instance_type,
+            "replay_examples_count": cloud_result.replay_examples_count,
+            "synthetic_anchor_count": cloud_result.synthetic_anchor_count,
+        },
+    )
 
 
 def run_scheduled_train(
@@ -290,6 +410,11 @@ def run_scheduled_train(
     lora_hook: TierHook | None = None,
     embedder: Embedder | None = None,
     http_client: httpx.Client | None = None,
+    cloud_provider: CloudProvider | None = None,
+    cloud_executor: CommandExecutor | None = None,
+    backend_runner: BackendRunner | None = None,
+    ollama_importer: OllamaImporter | None = None,
+    publish_uploader: PublishUploader | None = None,
 ) -> ScheduledTrainReport:
     """Execute one scheduled training cycle across the volume-based adaptation ladder."""
     target_buffer = (
@@ -315,6 +440,12 @@ def run_scheduled_train(
     bundle_path: str | None = None
     bank_path: str | None = None
     setfit_model_path: str | None = None
+    manifest_path: str | None = None
+    modelfile: str | None = None
+    gguf_q4_k_m: str | None = None
+    gguf_q8_0: str | None = None
+    artifact_uri: str | None = None
+    cloud_audit_log: str | None = None
 
     if tier == "cold_start":
         opt_result = run_optimize_dspy(
@@ -404,23 +535,18 @@ def run_scheduled_train(
             )
 
     else:  # tier == "full_replay_lora"
-        if lora_hook is None:
-            return ScheduledTrainReport(
-                generated_at=datetime.now(UTC).isoformat(),
-                tier=tier,
-                status="deferred_hook",
-                real_audited_count=real_n,
-                cold_start_threshold=options.cold_start_max_samples,
-                lora_threshold=config.training.min_real_samples_for_lora,
-                staged_for_shadow=False,
-                auto_promoted=False,
-                ingest_summary=ingest_summary,
-                notes=[
-                    "Full-replay LoRA hook not registered (Ticket #13); "
-                    "active configuration untouched."
-                ],
+        if lora_hook is not None:
+            hook_res = lora_hook(config, entries, options)
+        else:
+            hook_res = run_default_full_replay_lora_hook(
+                config,
+                entries,
+                options,
+                cloud_provider=cloud_provider,
+                cloud_executor=cloud_executor,
+                backend_runner=backend_runner,
+                ollama_importer=ollama_importer,
             )
-        hook_res = lora_hook(config, entries, options)
         run_id = hook_res.run_id
         run_dir = Path(hook_res.artifact_dir).expanduser().resolve()
         candidate_ref = hook_res.candidate_ref
@@ -428,6 +554,23 @@ def run_scheduled_train(
         bundle_path = hook_res.bundle_path
         bank_path = hook_res.bank_path
         setfit_model_path = hook_res.setfit_model_path
+        details = hook_res.details
+        manifest_path = (
+            str(details["manifest_path"]) if details.get("manifest_path") is not None else None
+        )
+        modelfile = str(details["modelfile"]) if details.get("modelfile") is not None else None
+        gguf_q4_k_m = (
+            str(details["gguf_q4_k_m"]) if details.get("gguf_q4_k_m") is not None else None
+        )
+        gguf_q8_0 = str(details["gguf_q8_0"]) if details.get("gguf_q8_0") is not None else None
+        artifact_uri = (
+            str(details["artifact_uri"]) if details.get("artifact_uri") is not None else None
+        )
+        cloud_audit_log = (
+            str(details["cloud_audit_log"])
+            if details.get("cloud_audit_log") is not None
+            else None
+        )
 
     # Gate candidate through `olive-oil eval` on the immutable frozen validation suite.
     eval_dir = (run_dir / "eval").resolve()
@@ -463,10 +606,35 @@ def run_scheduled_train(
     raw_failed = eval_data.get("failed_gates", [])
     failed_gates = [str(g) for g in raw_failed] if isinstance(raw_failed, list) else []
 
+    if manifest_path is not None and Path(manifest_path).is_file():
+        update_manifest_artifacts(
+            Path(manifest_path),
+            eval_report_json=str(eval_json),
+            eval_report_md=str(eval_md),
+        )
+
     staged_path_str: str | None = None
+    publish_summary: PublishSummary | None = None
     if eval_passed:
         status: ScheduledStatus = "staged_for_shadow"
         staged_for_shadow = True
+
+        if options.publish_to_hf and manifest_path is not None:
+            publish_summary = run_publish(
+                config,
+                PublishOptions(
+                    manifest_path=Path(manifest_path),
+                    eval_report_path=eval_json,
+                    private=config.training.hf_private,
+                    dry_run=options.publish_dry_run,
+                ),
+                uploader=publish_uploader,
+            )
+            notes.append(
+                f"Published candidate bundle to Hugging Face repo '{publish_summary.hf_repo}' "
+                f"(private={publish_summary.private}, mode={publish_summary.upload.mode})."
+            )
+
         staged_file = _stage_passing_candidate(
             config,
             tier=tier,
@@ -477,6 +645,13 @@ def run_scheduled_train(
             setfit_model_path=setfit_model_path,
             eval_report_json=eval_json,
             eval_report_md=eval_md,
+            manifest_path=manifest_path,
+            modelfile=modelfile,
+            gguf_q4_k_m=gguf_q4_k_m,
+            gguf_q8_0=gguf_q8_0,
+            artifact_uri=artifact_uri,
+            cloud_audit_log=cloud_audit_log,
+            hf_published_repo=publish_summary.hf_repo if publish_summary is not None else None,
         )
         staged_path_str = str(staged_file)
         notes.append(
@@ -504,12 +679,17 @@ def run_scheduled_train(
         bundle_path=bundle_path,
         bank_path=bank_path,
         setfit_model_path=setfit_model_path,
+        manifest_path=manifest_path,
+        modelfile=modelfile,
+        artifact_uri=artifact_uri,
+        cloud_audit_log=cloud_audit_log,
         eval_report_json=str(eval_json),
         eval_report_md=str(eval_md),
         eval_passed=eval_passed,
         failed_gates=failed_gates,
         staged_for_shadow=staged_for_shadow,
         shadow_staging_path=staged_path_str,
+        publish_summary=publish_summary,
         auto_promoted=False,
         ingest_summary=ingest_summary,
         notes=notes,
@@ -535,12 +715,25 @@ def format_scheduled_train_report(report: ScheduledTrainReport) -> str:
         lines.append(f"- bank_path:          {report.bank_path}")
     if report.setfit_model_path:
         lines.append(f"- setfit_model_path:  {report.setfit_model_path}")
+    if report.manifest_path:
+        lines.append(f"- manifest_path:      {report.manifest_path}")
+    if report.modelfile:
+        lines.append(f"- modelfile:          {report.modelfile}")
+    if report.artifact_uri:
+        lines.append(f"- artifact_uri:       {report.artifact_uri}")
+    if report.cloud_audit_log:
+        lines.append(f"- cloud_audit_log:    {report.cloud_audit_log}")
     if report.eval_report_json:
         gate_str = "PASS" if report.eval_passed else f"FAIL ({', '.join(report.failed_gates)})"
         lines.append(f"- frozen_eval_gate:   {gate_str}")
         lines.append(f"- eval_report_json:   {report.eval_report_json}")
     if report.staged_for_shadow and report.shadow_staging_path:
         lines.append(f"- shadow_staging:     {report.shadow_staging_path}")
+    if report.publish_summary is not None:
+        lines.append(
+            f"- hf_publish:         {report.publish_summary.hf_repo} "
+            f"(private={report.publish_summary.private}, mode={report.publish_summary.upload.mode})"
+        )
     lines.append("- auto_promoted:      false (active olive-oil.toml untouched)")
     for note in report.notes:
         lines.append(f"  note: {note}")

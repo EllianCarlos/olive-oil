@@ -157,6 +157,17 @@ class TrainingConfig(BaseModel):
     min_real_samples_for_lora: int = Field(default=200, ge=1)
     hf_repo: str = ""
     hf_private: bool = True
+    region: str = ""
+    zone: str = ""
+    project: str = ""
+    resource_group: str = ""
+    image: str = ""
+    subnet_id: str = ""
+    key_name: str = ""
+    ssh_user: str = ""
+    job_timeout_secs: int = Field(default=7200, ge=1)
+    termination_retries: int = Field(default=3, ge=1)
+    rare_class_anchors_per_reason: int = Field(default=4, ge=0)
 
 
 class EarlyExitConfig(BaseModel):
@@ -224,6 +235,11 @@ _ENV_ALIASES: dict[str, tuple[str, ...]] = {
     "OLIVE_OIL_SETFIT_ENABLED": ("setfit", "enabled"),
     "OLIVE_OIL_SETFIT_MODEL_PATH": ("setfit", "model_path"),
     "OLIVE_OIL_SETFIT_EMBEDDING_MODEL": ("setfit", "embedding_model"),
+    "OLIVE_OIL_TRAINING_PROVIDER": ("training", "provider"),
+    "OLIVE_OIL_TRAINING_INSTANCE_TYPE": ("training", "instance_type"),
+    "OLIVE_OIL_TRAINING_SPOT": ("training", "spot"),
+    "OLIVE_OIL_TRAINING_ARTIFACT_BUCKET": ("training", "artifact_bucket"),
+    "OLIVE_OIL_TRAINING_BASE_MODEL_HF": ("training", "base_model_hf"),
 }
 
 

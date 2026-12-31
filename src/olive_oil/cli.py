@@ -27,6 +27,7 @@ from olive_oil.benchmark import (
     parse_candidate_args,
     run_benchmark_command,
 )
+from olive_oil.cloud_runner import CloudRunnerError
 from olive_oil.config import load_config
 from olive_oil.doctor import format_doctor_report, run_doctor
 from olive_oil.dspy_opt import MissingDSPyDependencyError
@@ -648,6 +649,45 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Run DSPy candidate scoring offline without calling Ollama chat/embed.",
     )
     sched_parser.add_argument(
+        "--lora-backend",
+        choices=("hf-peft-trl", "synthetic-mock"),
+        default="hf-peft-trl",
+        help="LoRA trainer backend for N >= min_real_samples_for_lora runs (default: hf-peft-trl).",
+    )
+    sched_parser.add_argument(
+        "--lora-dry-run",
+        action="store_true",
+        help=(
+            "Run the full_replay_lora tier with synthetic-mock LoRA, dry-run GGUF export, "
+            "and mock Ollama Modelfile import."
+        ),
+    )
+    sched_parser.add_argument(
+        "--ollama-importer",
+        choices=("auto", "cli", "mock"),
+        default="auto",
+        help="How to import exported LoRA Modelfile into Ollama (default: auto).",
+    )
+    sched_parser.add_argument(
+        "--cloud-timeout-secs",
+        type=int,
+        default=None,
+        help="Override cloud GPU job timeout in seconds for full_replay_lora runs.",
+    )
+    sched_parser.add_argument(
+        "--publish-hf",
+        action="store_true",
+        help=(
+            "Optionally publish passing full_replay_lora candidates to Hugging Face Hub "
+            "(enforces private repo when trained on private Replay Buffer data)."
+        ),
+    )
+    sched_parser.add_argument(
+        "--publish-dry-run",
+        action="store_true",
+        help="Stage Hugging Face Model Card & bundle without uploading when --publish-hf is set.",
+    )
+    sched_parser.add_argument(
         "--seed",
         type=int,
         default=42,
@@ -1034,6 +1074,16 @@ def main(
         return 0 if replay_summary.error_count == 0 else 1
 
     if args.command == "scheduled-train":
+        effective_lora_backend: Literal["hf-peft-trl", "synthetic-mock"] = (
+            "synthetic-mock"
+            if args.lora_dry_run
+            else cast(Literal["hf-peft-trl", "synthetic-mock"], args.lora_backend)
+        )
+        effective_sched_importer: Literal["auto", "cli", "mock"] = (
+            "mock"
+            if args.lora_dry_run
+            else cast(Literal["auto", "cli", "mock"], args.ollama_importer)
+        )
         sched_options = ScheduledTrainOptions(
             adapter=cast(Literal["none", "pizza-delivery", "jsonl"], args.adapter),
             source=args.source,
@@ -1047,18 +1097,41 @@ def main(
             max_exemplars=args.max_exemplars,
             offline=args.offline,
             seed=args.seed,
+            lora_backend=effective_lora_backend,
+            lora_export_dry_run=bool(args.lora_dry_run),
+            ollama_importer_mode=effective_sched_importer,
+            cloud_timeout_secs=args.cloud_timeout_secs,
+            publish_to_hf=bool(args.publish_hf),
+            publish_dry_run=bool(args.publish_dry_run),
         )
         try:
             sched_report = run_scheduled_train(config, sched_options)
         except FrozenLeakageError as exc:
             err_stream.write(f"frozen leakage guard failed: {exc}\n")
             return 3
-        except (MissingDSPyDependencyError, MissingSetFitDependencyError) as exc:
+        except PrivacyBoundaryError as exc:
+            err_stream.write(f"privacy boundary check failed: {exc}\n")
+            return 3
+        except IncrementalAdapterError as exc:
+            err_stream.write(f"clean base-weight guard failed: {exc}\n")
+            return 4
+        except SafetyGateFailedError as exc:
+            err_stream.write(f"safety-gate check failed: {exc}\n")
+            return 4
+        except (
+            MissingDSPyDependencyError,
+            MissingSetFitDependencyError,
+            MissingTrainingDependencyError,
+        ) as exc:
             err_stream.write(f"missing optional training dependency: {exc}\n")
             return 5
+        except CloudRunnerError as exc:
+            err_stream.write(f"cloud runner failed: {exc}\n")
+            return 6
         except (
             ScheduledTrainError,
             SetFitTrainingError,
+            PublishError,
             FileNotFoundError,
             ValueError,
             ValidationError,
