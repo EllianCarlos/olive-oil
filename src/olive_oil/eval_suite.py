@@ -7,12 +7,16 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, TextIO
+from typing import TYPE_CHECKING, Literal, TextIO
 
+import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from olive_oil.config import OliveOilConfig
 from olive_oil.judge import CheckHandler, build_allowed_sections
+
+if TYPE_CHECKING:
+    from olive_oil.fewshot import Embedder
 from olive_oil.leakage import (
     default_private_frozen_dir,
     default_public_frozen_dir,
@@ -677,6 +681,8 @@ def run_eval_command(
     *,
     stdout: TextIO,
     stderr: TextIO,
+    http_client: httpx.Client | None = None,
+    embedder: Embedder | None = None,
 ) -> int:
     """Execute validation or full safety-gate evaluation for CLI / `eval/run_eval.py`."""
     try:
@@ -713,11 +719,22 @@ def run_eval_command(
 
     eval_config = config.model_copy(deep=True)
     eval_config.inference.shadow_model = ""
+    candidate_label = eval_config.inference.model
     if options.candidate:
-        eval_config.inference.model = options.candidate
-    candidate_label = options.candidate or eval_config.inference.model
+        from olive_oil.dspy_opt import load_prompt_bundle, resolve_prompt_bundle_path
 
-    handler = CheckHandler(eval_config)
+        bundle_path = resolve_prompt_bundle_path(options.candidate)
+        if bundle_path is not None:
+            bundle = load_prompt_bundle(bundle_path)
+            eval_config.fewshot.prompt_bundle_path = str(bundle_path)
+            if bundle.base_model.strip():
+                eval_config.inference.model = bundle.base_model.strip()
+            candidate_label = bundle.run_id
+        else:
+            eval_config.inference.model = options.candidate
+            candidate_label = options.candidate
+
+    handler = CheckHandler(eval_config, http_client=http_client, embedder=embedder)
     report = evaluate_suite(
         cases,
         handler,

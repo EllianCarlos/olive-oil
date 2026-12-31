@@ -105,6 +105,18 @@ class SignalsConfig(BaseModel):
     secret_values: SecretValuesSignalConfig = Field(default_factory=SecretValuesSignalConfig)
 
 
+class FewShotConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    embedding_model: str = "qwen3-embedding:0.6b"
+    top_k: int = Field(default=3, ge=0, le=20)
+    max_tokens: int = Field(default=350, ge=0)
+    min_similarity: float = Field(default=0.1, ge=-1.0, le=1.0)
+    bank_path: str = ""
+    prompt_bundle_path: str = ""
+
+
 class TrainingConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -129,6 +141,7 @@ class OliveOilConfig(BaseModel):
     normalizer: NormalizerConfig = Field(default_factory=NormalizerConfig)
     verifier: VerifierConfig = Field(default_factory=VerifierConfig)
     signals: SignalsConfig = Field(default_factory=SignalsConfig)
+    fewshot: FewShotConfig = Field(default_factory=FewShotConfig)
     training: TrainingConfig = Field(default_factory=TrainingConfig)
     repos: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
@@ -157,6 +170,9 @@ _ENV_ALIASES: dict[str, tuple[str, ...]] = {
     "OLIVE_OIL_INFERENCE_NUM_CTX": ("inference", "num_ctx"),
     "OLIVE_OIL_INFERENCE_API_KEY": ("inference", "api_key"),
     "OLIVE_OIL_FAIL_OPEN": ("verifier", "fail_open_on_unusable"),
+    "OLIVE_OIL_FEWSHOT_EMBEDDING_MODEL": ("fewshot", "embedding_model"),
+    "OLIVE_OIL_FEWSHOT_BANK_PATH": ("fewshot", "bank_path"),
+    "OLIVE_OIL_FEWSHOT_PROMPT_BUNDLE_PATH": ("fewshot", "prompt_bundle_path"),
 }
 
 

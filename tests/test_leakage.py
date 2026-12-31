@@ -352,3 +352,142 @@ def test_train_lora_refuses_public_and_private_frozen_contamination_before_train
     assert proc.returncode == 3
     assert "leakage" in proc.stderr.lower()
     assert not (tmp_path / "never-created-cli").exists()
+
+
+def test_optimize_dspy_refuses_public_and_private_frozen_contamination_before_running(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+    import sys
+
+    from olive_oil.dspy_opt import DSPyOptimizeOptions, run_optimize_dspy
+
+    public_dir = tmp_path / "frozen_public"
+    pub_req = _sample_request(
+        "pub-frozen-dspy-001",
+        request_text="Add request ID header to responses.",
+        patch="diff --git a/src/http.py b/src/http.py\n+++ b/src/http.py\n+REQ_ID = 'x-req'\n",
+    )
+    _write_frozen_case(
+        public_dir,
+        "public.jsonl",
+        case_id="pub-frozen-dspy-001",
+        request_payload=pub_req,
+    )
+
+    data_dir = tmp_path / "olive-data"
+    private_dir = data_dir / "private" / "frozen_regression"
+    priv_req = _sample_request(
+        "priv-reverted-dspy-001",
+        repo="owner/website",
+        request_text="Remove leftover spec files from repository.",
+        patch="diff --git a/docs/spec.md b/docs/spec.md\n+++ b/docs/spec.md\n+# spec\n",
+    )
+    _write_frozen_case(
+        private_dir,
+        "reverted.jsonl",
+        case_id="priv-reverted-dspy-001",
+        suite="private",
+        request_payload=priv_req,
+        expected_decision="hold",
+        expected_reason="off_request",
+        expected_quote={
+            "source": "request",
+            "text": "Remove leftover spec files from repository.",
+        },
+        critical=True,
+        reverted_regression=True,
+    )
+
+    cfg = OliveOilConfig(storage=StorageConfig(data_dir=str(data_dir)))
+
+    # 1. Programmatic check: private frozen regression disguised with new source_id
+    leaked_private_path = tmp_path / "leaked_dspy_private.jsonl"
+    leaked_private_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "source_id": "dspy-disguised-999",
+                "caller": "pizza-delivery",
+                "repo": "owner/website",
+                "content_hash": compute_content_hash(priv_req),
+                "outcome": "held_fixed",
+                "label": "hold",
+                "weight": 1.0,
+                "trainable": True,
+                "frozen_regression": False,
+                "ingested_at": "2026-12-31T00:00:00Z",
+                "expected_reason": "off_request",
+                "expected_quote": {
+                    "source": "request",
+                    "text": "Remove leftover spec files from repository.",
+                },
+                "request": {**priv_req, "source_id": "dspy-disguised-999"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    never_dir = tmp_path / "never-created-dspy"
+    with pytest.raises(FrozenLeakageError) as exc_info:
+        run_optimize_dspy(
+            cfg,
+            DSPyOptimizeOptions(
+                dataset_path=leaked_private_path,
+                output_dir=never_dir,
+                public_frozen_dir=public_dir,
+                offline=True,
+            ),
+        )
+
+    assert compute_content_hash(priv_req) in exc_info.value.leaked_hashes
+    assert not never_dir.exists()
+
+    # 2. Subprocess CLI check: public frozen source_id fails fast on training/optimize_dspy.py
+    leaked_public_path = tmp_path / "leaked_dspy_public.jsonl"
+    leaked_public_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "source_id": "pub-frozen-dspy-001",
+                "caller": "pizza-delivery",
+                "repo": "owner/app",
+                "content_hash": "0" * 64,
+                "outcome": "merged_good",
+                "label": "merge",
+                "weight": 1.0,
+                "trainable": True,
+                "frozen_regression": False,
+                "ingested_at": "2026-12-31T00:00:00Z",
+                "request": _sample_request(
+                    "pub-frozen-dspy-001",
+                    request_text="Different text but colliding frozen source_id.",
+                ),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    script = Path(__file__).resolve().parent.parent / "training" / "optimize_dspy.py"
+    never_cli_dir = tmp_path / "never-created-dspy-cli"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--dataset",
+            str(leaked_public_path),
+            "--output-dir",
+            str(never_cli_dir),
+            "--public-frozen-dir",
+            str(public_dir),
+            "--offline",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 3
+    assert "leakage" in proc.stderr.lower()
+    assert not never_cli_dir.exists()

@@ -1,6 +1,7 @@
 """Command-line interface for Olive Oil.
 
-Subcommands: `check`, `serve`, `eval`, `ingest`, `replay`, `doctor`, `shadow-report`, `smoke-train`.
+Subcommands: `check`, `serve`, `eval`, `ingest`, `replay`, `doctor`, `shadow-report`,
+`smoke-train`, `scheduled-train`.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from olive_oil.adapters import (
 )
 from olive_oil.config import load_config
 from olive_oil.doctor import format_doctor_report, run_doctor
+from olive_oil.dspy_opt import MissingDSPyDependencyError
 from olive_oil.eval_suite import EvalRunOptions, run_eval_command
 from olive_oil.judge import CheckHandler, JudgeError
 from olive_oil.leakage import FrozenLeakageError
@@ -35,6 +37,12 @@ from olive_oil.replay import (
     load_replay_buffer,
     replay_buffer_path,
     run_replay,
+)
+from olive_oil.scheduled_train import (
+    ScheduledTrainError,
+    ScheduledTrainOptions,
+    format_scheduled_train_report,
+    run_scheduled_train,
 )
 from olive_oil.schema import CheckRequest
 from olive_oil.server import serve
@@ -451,6 +459,97 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional path to write the machine-readable JSON replay summary.",
     )
 
+    sched_parser = subparsers.add_parser(
+        "scheduled-train",
+        help=(
+            "Sync feedback into the Replay Buffer, dispatch the volume-appropriate adaptation "
+            "tier (N < 50 few-shot + DSPy), gate on the frozen suite, and stage passing "
+            "candidates for shadow review without auto-promoting active config."
+        ),
+    )
+    sched_parser.add_argument(
+        "--config",
+        dest="sub_config_path",
+        default=None,
+        help="Path to olive-oil.toml.",
+    )
+    sched_parser.add_argument(
+        "--adapter",
+        choices=("none", "pizza-delivery", "jsonl"),
+        default="none",
+        help="Optional feedback adapter to sync before training (default: none).",
+    )
+    sched_parser.add_argument(
+        "--source",
+        default=None,
+        help=(
+            "Feedback source path (SQLite ledger/data_dir for 'pizza-delivery' or JSONL file "
+            "for 'jsonl')."
+        ),
+    )
+    sched_parser.add_argument(
+        "--artifacts-dir",
+        type=Path,
+        default=None,
+        help="Optional artifacts directory for '--adapter pizza-delivery'.",
+    )
+    sched_parser.add_argument(
+        "--replay-buffer",
+        type=Path,
+        default=None,
+        help=(
+            "Override Replay Buffer path "
+            "(default: <storage.data_dir>/private/replay_buffer.jsonl)."
+        ),
+    )
+    sched_parser.add_argument(
+        "--suite",
+        default="frozen",
+        help="Frozen evaluation suite to gate candidates on (default: frozen).",
+    )
+    sched_parser.add_argument(
+        "--public-frozen-dir",
+        type=Path,
+        default=None,
+        help="Override public frozen validation suite directory.",
+    )
+    sched_parser.add_argument(
+        "--private-frozen-dir",
+        type=Path,
+        default=None,
+        help="Override private frozen regression directory.",
+    )
+    sched_parser.add_argument(
+        "--backend",
+        choices=("auto", "dspy", "local"),
+        default="auto",
+        help="DSPy optimizer backend for cold-start/mid runs (default: auto).",
+    )
+    sched_parser.add_argument(
+        "--max-exemplars",
+        type=int,
+        default=6,
+        help="Maximum curated few-shot exemplars in candidate bundle (default: 6).",
+    )
+    sched_parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Run DSPy candidate scoring offline without calling Ollama chat/embed.",
+    )
+    sched_parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Deterministic random seed (default: 42).",
+    )
+    sched_parser.add_argument(
+        "--format",
+        dest="output_format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format (default: text).",
+    )
+
     return parser
 
 
@@ -693,6 +792,48 @@ def main(
         else:
             out_stream.write(format_replay_summary(replay_summary))
         return 0 if replay_summary.error_count == 0 else 1
+
+    if args.command == "scheduled-train":
+        sched_options = ScheduledTrainOptions(
+            adapter=cast(Literal["none", "pizza-delivery", "jsonl"], args.adapter),
+            source=args.source,
+            artifacts_dir=args.artifacts_dir,
+            replay_buffer_path=args.replay_buffer,
+            eval_suite=args.suite,
+            public_frozen_dir=args.public_frozen_dir,
+            private_frozen_dir=args.private_frozen_dir,
+            dspy_backend=cast(Literal["auto", "dspy", "local"], args.backend),
+            max_exemplars=args.max_exemplars,
+            offline=args.offline,
+            seed=args.seed,
+        )
+        try:
+            sched_report = run_scheduled_train(config, sched_options)
+        except FrozenLeakageError as exc:
+            err_stream.write(f"frozen leakage guard failed: {exc}\n")
+            return 3
+        except MissingDSPyDependencyError as exc:
+            err_stream.write(f"missing dspy dependency: {exc}\n")
+            return 5
+        except (
+            ScheduledTrainError,
+            FileNotFoundError,
+            ValueError,
+            ValidationError,
+            sqlite3.Error,
+        ) as exc:
+            err_stream.write(f"scheduled-train failed: {exc}\n")
+            return 2
+
+        if args.output_format == "json":
+            out_stream.write(sched_report.model_dump_json(indent=2) + "\n")
+        else:
+            out_stream.write(format_scheduled_train_report(sched_report))
+
+        if sched_report.status == "rejected":
+            return 1
+        return 0
+
     err_stream.write(f"unknown command: {args.command}\n")
     return 2
 

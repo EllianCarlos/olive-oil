@@ -27,6 +27,7 @@ from olive_oil.schema import (
 from olive_oil.signals import SignalHit, detect_signal_hits
 
 if TYPE_CHECKING:
+    from olive_oil.fewshot import Embedder, FewShotExemplar, FewShotMistakeBank
     from olive_oil.shadow import ShadowMode, ShadowRunner
     from olive_oil.verify import VerificationTelemetry
 
@@ -432,6 +433,10 @@ class CheckHandler:
         shadow_runner: ShadowRunner | None = None,
         shadow_mode: ShadowMode = "live",
         shadow_async: bool = True,
+        embedder: Embedder | None = None,
+        fewshot_bank: FewShotMistakeBank | None = None,
+        extra_instructions: str = "",
+        extra_exemplars: Sequence[FewShotExemplar] = (),
     ) -> None:
         self.config = config
         self._signal_detector = signal_detector
@@ -441,6 +446,10 @@ class CheckHandler:
         self._shadow_runner = shadow_runner
         self._shadow_mode: ShadowMode = shadow_mode
         self._shadow_async = shadow_async
+        self._embedder = embedder
+        self._fewshot_bank = fewshot_bank
+        self._extra_instructions = extra_instructions
+        self._extra_exemplars = tuple(extra_exemplars)
 
     @property
     def shadow_runner(self) -> ShadowRunner | None:
@@ -475,13 +484,61 @@ class CheckHandler:
         if self._prompt_builder is not None:
             messages = self._prompt_builder(request, signals, effective_config)
         else:
+            from pathlib import Path
+
+            from olive_oil.fewshot import FewShotExemplar, load_mistake_bank, retrieve_exemplars
             from olive_oil.normalize import normalize_request
+
+            bundle_instructions = self._extra_instructions
+            bundle_exemplars: list[FewShotExemplar] = list(self._extra_exemplars)
+            active_bank = self._fewshot_bank
+
+            bundle_path_str = effective_config.fewshot.prompt_bundle_path.strip()
+            if bundle_path_str:
+                bundle_file = Path(bundle_path_str).expanduser()
+                if bundle_file.is_file():
+                    try:
+                        bundle_data = json.loads(bundle_file.read_text(encoding="utf-8"))
+                        if isinstance(bundle_data, dict):
+                            opt_instr = bundle_data.get("optimized_instructions")
+                            if isinstance(opt_instr, str) and opt_instr.strip():
+                                bundle_instructions = (
+                                    f"{bundle_instructions}\n\n{opt_instr.strip()}".strip()
+                                    if bundle_instructions
+                                    else opt_instr.strip()
+                                )
+                            raw_exs = bundle_data.get("exemplars")
+                            if isinstance(raw_exs, list):
+                                for raw_ex in raw_exs:
+                                    bundle_exemplars.append(FewShotExemplar.model_validate(raw_ex))
+                            if active_bank is None:
+                                b_path = bundle_data.get("bank_path")
+                                if isinstance(b_path, str) and b_path.strip():
+                                    active_bank = load_mistake_bank(Path(b_path).expanduser())
+                    except Exception:
+                        logger.warning(
+                            "Failed to load prompt bundle from %s; ignoring bundle",
+                            bundle_file,
+                            exc_info=True,
+                        )
+
+            retrieved = retrieve_exemplars(
+                request,
+                signals,
+                effective_config,
+                bank=active_bank,
+                extra_exemplars=bundle_exemplars,
+                embedder=self._embedder,
+                http_client=self._http_client,
+            )
 
             normalized = normalize_request(
                 request,
                 signals,
                 effective_config,
                 signal_hits=signal_hits,
+                fewshot_exemplars=retrieved,
+                extra_instructions=bundle_instructions,
             )
             messages = normalized.messages
             allowed_sections = normalized.allowed_sections
