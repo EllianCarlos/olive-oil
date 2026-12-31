@@ -1,7 +1,7 @@
 """Command-line interface for Olive Oil.
 
 Subcommands: `check`, `serve`, `eval`, `ingest`, `replay`, `doctor`, `shadow-report`,
-`smoke-train`, `scheduled-train`.
+`smoke-train`, `scheduled-train`, `publish`.
 """
 
 from __future__ import annotations
@@ -29,6 +29,15 @@ from olive_oil.eval_suite import EvalRunOptions, run_eval_command
 from olive_oil.judge import CheckHandler, JudgeError
 from olive_oil.leakage import FrozenLeakageError
 from olive_oil.lora_trainer import MissingTrainingDependencyError
+from olive_oil.publish import (
+    PrivacyBoundaryError,
+    PublishArtifactError,
+    PublishError,
+    PublishOptions,
+    SafetyGateFailedError,
+    format_publish_summary,
+    run_publish,
+)
 from olive_oil.replay import (
     ReplayBufferEntry,
     format_ingest_summary,
@@ -550,6 +559,87 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Output format (default: text).",
     )
 
+    publish_parser = subparsers.add_parser(
+        "publish",
+        help=(
+            "Validate safety-gate eval report and data-privacy boundary, generate an "
+            "Apache-2.0 Model Card, and stage/upload a release to Hugging Face Hub."
+        ),
+    )
+    publish_parser.add_argument(
+        "--config",
+        dest="sub_config_path",
+        default=None,
+        help="Path to olive-oil.toml.",
+    )
+    publish_parser.add_argument(
+        "--manifest",
+        dest="manifest_path",
+        type=Path,
+        required=True,
+        help="Path to training-manifest.json.",
+    )
+    publish_parser.add_argument(
+        "--eval-report",
+        dest="eval_report_path",
+        type=Path,
+        default=None,
+        help="Path to eval-report.json.",
+    )
+    publish_parser.add_argument(
+        "--hf-repo",
+        default=None,
+        help="Target Hugging Face repository ID (overrides training.hf_repo).",
+    )
+    publish_vis = publish_parser.add_mutually_exclusive_group()
+    publish_vis.add_argument(
+        "--private",
+        dest="visibility",
+        action="store_const",
+        const=True,
+        help="Target a private Hugging Face repository.",
+    )
+    publish_vis.add_argument(
+        "--public",
+        dest="visibility",
+        action="store_const",
+        const=False,
+        help="Target a public Hugging Face repository (refused if manifest contains private data).",
+    )
+    publish_parser.set_defaults(visibility=None)
+    publish_parser.add_argument(
+        "--release-tag",
+        default=None,
+        help="Optional release version tag (e.g. model-v0.1.0).",
+    )
+    publish_parser.add_argument(
+        "--staging-dir",
+        type=Path,
+        default=None,
+        help="Directory where staged artifacts and generated README.md are written.",
+    )
+    publish_parser.add_argument(
+        "--skip-merged",
+        action="store_true",
+        help="Do not stage merged full weights.",
+    )
+    publish_parser.add_argument(
+        "--commit-message",
+        default=None,
+        help="Custom Hugging Face commit message.",
+    )
+    publish_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run all gates, generate Model Card, and stage files without uploading.",
+    )
+    publish_parser.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Emit publish summary as machine-readable JSON.",
+    )
+
     return parser
 
 
@@ -691,6 +781,39 @@ def main(
 
         if args.require_eval_pass and not smoke_summary.eval_passed:
             return 1
+        return 0
+
+    if args.command == "publish":
+        publish_options = PublishOptions(
+            manifest_path=args.manifest_path,
+            eval_report_path=args.eval_report_path,
+            hf_repo=args.hf_repo,
+            private=args.visibility,
+            release_tag=args.release_tag,
+            staging_dir=args.staging_dir,
+            include_merged=not args.skip_merged,
+            dry_run=args.dry_run,
+            commit_message=args.commit_message,
+        )
+        try:
+            publish_summary = run_publish(config, publish_options)
+        except PrivacyBoundaryError as exc:
+            err_stream.write(f"privacy boundary check failed: {exc}\n")
+            return 3
+        except SafetyGateFailedError as exc:
+            err_stream.write(f"safety-gate check failed: {exc}\n")
+            return 4
+        except PublishArtifactError as exc:
+            err_stream.write(f"publish artifact check failed: {exc}\n")
+            return 5
+        except (PublishError, FileNotFoundError, ValueError, ValidationError) as exc:
+            err_stream.write(f"publish failed: {exc}\n")
+            return 1
+
+        if args.json_output:
+            out_stream.write(publish_summary.model_dump_json(indent=2) + "\n")
+        else:
+            out_stream.write(format_publish_summary(publish_summary))
         return 0
 
     if args.command == "ingest":

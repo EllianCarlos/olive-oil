@@ -491,3 +491,88 @@ def test_optimize_dspy_refuses_public_and_private_frozen_contamination_before_ru
     assert proc.returncode == 3
     assert "leakage" in proc.stderr.lower()
     assert not never_cli_dir.exists()
+
+
+def test_publish_gate_refuses_public_hf_upload_when_manifest_contains_private_ledger_data(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+    import sys
+
+    from olive_oil.publish import PrivacyBoundaryError, enforce_privacy_boundary
+    from olive_oil.training_manifest import (
+        DatasetSourceSummary,
+        SampleCounts,
+        TrainingArtifactPaths,
+        TrainingManifest,
+        build_base_model_attribution,
+        write_training_manifest,
+    )
+
+    run_dir = tmp_path / "private-release"
+    run_dir.mkdir()
+    attribution = build_base_model_attribution("AtlaAI/Selene-1-Mini-Llama-3.1-8B")
+    manifest = TrainingManifest(
+        run_id="lora-priv-001",
+        run_kind="full_replay_lora",
+        created_at="2026-12-31T18:00:00+00:00",
+        backend="hf-peft-trl",
+        base_model_hf="AtlaAI/Selene-1-Mini-Llama-3.1-8B",
+        license=attribution.license,
+        base_model_attribution=attribution,
+        dataset_sources=[
+            DatasetSourceSummary(
+                name="pizza-delivery-replay",
+                path="/data/private/replay_buffer.jsonl",
+                source_kind="private_ledger",
+                sample_count=200,
+                contains_private_data=True,
+            )
+        ],
+        contains_private_data=True,
+        sample_counts=SampleCounts(
+            total=200,
+            hold=100,
+            merge=100,
+            public_synthetic=0,
+            private_ledger=200,
+        ),
+        frozen_suite_checked=True,
+        frozen_suite_case_count=120,
+        artifacts=TrainingArtifactPaths(
+            run_dir=str(run_dir),
+            adapter_dir=str(run_dir / "adapter"),
+        ),
+    )
+    manifest_path = write_training_manifest(manifest, run_dir / "training-manifest.json")
+
+    with pytest.raises(PrivacyBoundaryError):
+        enforce_privacy_boundary(manifest_path, private=False)
+
+    script = Path(__file__).resolve().parent.parent / "training" / "publish_model.py"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--manifest",
+            str(manifest_path),
+            "--hf-repo",
+            "EllianCarlos/olive-oil-public",
+            "--public",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 3
+    assert "privacy" in proc.stderr.lower()
+
+    workflow = (
+        Path(__file__).resolve().parent.parent / ".github" / "workflows" / "publish-model.yml"
+    )
+    assert workflow.is_file()
+    workflow_text = workflow.read_text(encoding="utf-8")
+    assert workflow_text.index("training/publish_model.py") < workflow_text.index(
+        "huggingface-cli upload"
+    )
