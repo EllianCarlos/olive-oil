@@ -33,7 +33,10 @@ def create_app(
         try:
             return active_handler.check(request)
         except JudgeError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=502,
+                detail={"error": exc.error_code, "message": str(exc)},
+            ) from exc
 
     return app
 
