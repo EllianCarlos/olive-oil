@@ -655,3 +655,60 @@ def test_check_handler_applies_per_repo_verifier_overrides() -> None:
         CheckHandler(cfg, http_client=http_client).check(_sample_request())
 
     assert exc_info.value.error_code == "unusable_after_retry"
+
+
+def test_check_with_telemetry_tracks_first_pass_vs_repaired_quote_validity() -> None:
+    def valid_first_pass(_request: httpx.Request) -> httpx.Response:
+        return _ollama_chat_response(
+            {
+                "decision": "hold",
+                "reason": "reviewer_advised_against",
+                "quote_source": "review",
+                "quote_text": "the branch should simply not be merged",
+                "confidence": 0.96,
+            }
+        )
+
+    cfg = OliveOilConfig(verifier=VerifierConfig(max_repair_retries=1))
+    with httpx.Client(transport=httpx.MockTransport(valid_first_pass)) as http_client:
+        resp1, tel1 = CheckHandler(cfg, http_client=http_client).check_with_telemetry(
+            _sample_request()
+        )
+    assert resp1.decision == Decision.HOLD
+    assert tel1.hold_attempted_on_first_pass is True
+    assert tel1.first_pass_quote_valid is True
+    assert tel1.repair_retries_used == 0
+
+    turn = 0
+
+    def repaired_second_pass(_request: httpx.Request) -> httpx.Response:
+        nonlocal turn
+        turn += 1
+        if turn == 1:
+            return _ollama_chat_response(
+                {
+                    "decision": "hold",
+                    "reason": "reviewer_advised_against",
+                    "quote_source": "review",
+                    "quote_text": "paraphrased quote not verbatim anywhere",
+                    "confidence": 0.85,
+                }
+            )
+        return _ollama_chat_response(
+            {
+                "decision": "hold",
+                "reason": "reviewer_advised_against",
+                "quote_source": "review",
+                "quote_text": "the branch should simply not be merged",
+                "confidence": 0.95,
+            }
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(repaired_second_pass)) as http_client:
+        resp2, tel2 = CheckHandler(cfg, http_client=http_client).check_with_telemetry(
+            _sample_request()
+        )
+    assert resp2.decision == Decision.HOLD
+    assert tel2.hold_attempted_on_first_pass is True
+    assert tel2.first_pass_quote_valid is False
+    assert tel2.repair_retries_used == 1

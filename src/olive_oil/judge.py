@@ -28,6 +28,7 @@ from olive_oil.signals import SignalHit, detect_signal_hits
 
 if TYPE_CHECKING:
     from olive_oil.shadow import ShadowMode, ShadowRunner
+    from olive_oil.verify import VerificationTelemetry
 
 logger = logging.getLogger(__name__)
 
@@ -452,14 +453,16 @@ class CheckHandler:
             return True
         return self._shadow_runner.wait(timeout=timeout)
 
-    def check(
+    def check_with_telemetry(
         self,
         request: CheckRequest,
         *,
         shadow_mode: Literal["live", "replay"] | None = None,
         shadow_async: bool | None = None,
-    ) -> CheckResponse:
-        """Execute a merge-check request and return a schema-valid v1 response."""
+    ) -> tuple[CheckResponse, VerificationTelemetry]:
+        """Execute a merge-check request and return both response and Stage C telemetry."""
+        from olive_oil.verify import VerificationTelemetry, verify_with_retry_detailed
+
         effective_config = self.config.for_repo(request.repo)
         if self._signal_detector is not None:
             signal_hits: list[SignalHit] | None = None
@@ -489,10 +492,13 @@ class CheckHandler:
             response = self._verdict_verifier(
                 request, signals, client, effective_config, messages
             )
+            telemetry = VerificationTelemetry(
+                hold_attempted_on_first_pass=response.decision == Decision.HOLD
+                or response.fallback_applied == "invalid_hold_coerced_to_merge",
+                first_pass_quote_valid=response.fallback_applied != "invalid_hold_coerced_to_merge",
+            )
         else:
-            from olive_oil.verify import verify_with_retry
-
-            response = verify_with_retry(
+            response, telemetry = verify_with_retry_detailed(
                 request,
                 signals,
                 client,
@@ -522,4 +528,19 @@ class CheckHandler:
             except Exception:
                 logger.warning("Failed to dispatch shadow execution", exc_info=True)
 
+        return response, telemetry
+
+    def check(
+        self,
+        request: CheckRequest,
+        *,
+        shadow_mode: Literal["live", "replay"] | None = None,
+        shadow_async: bool | None = None,
+    ) -> CheckResponse:
+        """Execute a merge-check request and return a schema-valid v1 response."""
+        response, _telemetry = self.check_with_telemetry(
+            request,
+            shadow_mode=shadow_mode,
+            shadow_async=shadow_async,
+        )
         return response
