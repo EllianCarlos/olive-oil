@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Sequence
 from typing import TextIO
@@ -97,7 +98,12 @@ def main(
         handler = CheckHandler(config)
         try:
             response = handler.check(request)
-        except (JudgeError, ValidationError) as exc:
+        except JudgeError as exc:
+            err_stream.write(
+                json.dumps({"error": exc.error_code, "message": str(exc)}) + "\n"
+            )
+            return 1
+        except ValidationError as exc:
             err_stream.write(f"merge-check failed: {exc}\n")
             return 1
 

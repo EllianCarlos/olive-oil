@@ -39,19 +39,27 @@ def _asgi_request(
 
 
 class _FakeOllamaState:
-    def __init__(self, verdict_payload: dict[str, Any], *, status_code: int = 200) -> None:
+    def __init__(
+        self,
+        verdict_payload: dict[str, Any] | str,
+        *,
+        status_code: int = 200,
+        delay_secs: float = 0.0,
+    ) -> None:
         self.verdict_payload = verdict_payload
         self.status_code = status_code
+        self.delay_secs = delay_secs
         self.requests: list[dict[str, Any]] = []
 
 
 @contextmanager
 def fake_ollama_server(
-    verdict_payload: dict[str, Any],
+    verdict_payload: dict[str, Any] | str,
     *,
     status_code: int = 200,
+    delay_secs: float = 0.0,
 ) -> Iterator[tuple[str, _FakeOllamaState]]:
-    state = _FakeOllamaState(verdict_payload, status_code=status_code)
+    state = _FakeOllamaState(verdict_payload, status_code=status_code, delay_secs=delay_secs)
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
@@ -60,6 +68,11 @@ def fake_ollama_server(
             body = json.loads(raw_body)
             state.requests.append(body)
 
+            if state.delay_secs > 0:
+                import time
+
+                time.sleep(state.delay_secs)
+
             if state.status_code != 200:
                 self.send_response(state.status_code)
                 self.send_header("Content-Type", "application/json")
@@ -67,22 +80,30 @@ def fake_ollama_server(
                 self.wfile.write(b'{"error": "simulated backend failure"}')
                 return
 
+            content = (
+                state.verdict_payload
+                if isinstance(state.verdict_payload, str)
+                else json.dumps(state.verdict_payload)
+            )
             response_body = json.dumps(
                 {
                     "model": body["model"],
                     "message": {
                         "role": "assistant",
-                        "content": json.dumps(state.verdict_payload),
+                        "content": content,
                     },
                     "prompt_eval_count": 321,
                     "eval_count": 42,
                 }
             ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(response_body)))
-            self.end_headers()
-            self.wfile.write(response_body)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(response_body)))
+                self.end_headers()
+                self.wfile.write(response_body)
+            except BrokenPipeError:
+                return
 
         def log_message(self, format: str, *args: object) -> None:
             # Silence stdlib HTTP server stderr logs during pytest runs.
@@ -100,7 +121,16 @@ def fake_ollama_server(
         thread.join(timeout=2)
 
 
-def _write_config(tmp_path: Path, base_url: str, model: str = "atla/selene-mini") -> Path:
+def _write_config(
+    tmp_path: Path,
+    base_url: str,
+    model: str = "atla/selene-mini",
+    *,
+    timeout_secs: float = 10.0,
+    fail_open_on_unusable: bool = True,
+    allow_cross_source_rescue: bool = True,
+    max_repair_retries: int = 1,
+) -> Path:
     cfg_path = tmp_path / "olive-oil.toml"
     cfg_path.write_text(
         f"""
@@ -114,7 +144,13 @@ base_url = "{base_url}"
 model = "{model}"
 temperature = 0.0
 num_ctx = 4096
-timeout_secs = 10
+timeout_secs = {timeout_secs}
+
+[verifier]
+min_quote_chars = 8
+max_repair_retries = {max_repair_retries}
+allow_cross_source_rescue = {"true" if allow_cross_source_rescue else "false"}
+fail_open_on_unusable = {"true" if fail_open_on_unusable else "false"}
 """,
         encoding="utf-8",
     )
@@ -340,13 +376,16 @@ def test_both_transports_reject_author_handoff_without_calling_ollama(tmp_path: 
 def test_backend_failure_returns_clean_error_on_both_transports(tmp_path: Path) -> None:
     req_payload = _website_pr_request()
 
-    with fake_ollama_server({}, status_code=500) as (base_url, _state):
-        cfg_path = _write_config(tmp_path, base_url)
+    with fake_ollama_server({}, status_code=500) as (base_url, state):
+        cfg_path = _write_config(tmp_path, base_url, fail_open_on_unusable=False)
         cfg = load_config(cfg_path, env={})
         app = create_app(cfg)
 
         http_resp = _asgi_request(app, "POST", "/v1/check", json_body=req_payload)
         assert http_resp.status_code == 502
+        http_detail = http_resp.json()["detail"]
+        assert http_detail["error"] == "unusable_after_retry"
+        assert http_detail["message"]
 
         stdout = io.StringIO()
         stderr = io.StringIO()
@@ -357,7 +396,152 @@ def test_backend_failure_returns_clean_error_on_both_transports(tmp_path: Path) 
             stderr=stderr,
         )
         assert exit_code != 0
-        assert stderr.getvalue().strip() != ""
+        cli_error = json.loads(stderr.getvalue())
+        assert cli_error["error"] == "unusable_after_retry"
+        assert cli_error["message"]
+
+    # 1 initial call + 1 retry for each transport (HTTP + stdio = 4 calls)
+    assert len(state.requests) == 4
+
+
+@pytest.mark.parametrize(
+    ("verdict_payload", "status_code", "delay_secs", "timeout_secs"),
+    [
+        ({}, 500, 0.0, 5.0),
+        ("not valid json {{{", 200, 0.0, 5.0),
+        ({"decision": "merge"}, 200, 0.4, 0.1),
+    ],
+)
+def test_backend_unusable_fails_open_identically_on_both_transports(
+    tmp_path: Path,
+    verdict_payload: dict[str, Any] | str,
+    status_code: int,
+    delay_secs: float,
+    timeout_secs: float,
+) -> None:
+    req_payload = _website_pr_request()
+
+    with fake_ollama_server(
+        verdict_payload,
+        status_code=status_code,
+        delay_secs=delay_secs,
+    ) as (base_url, state):
+        cfg_path = _write_config(
+            tmp_path,
+            base_url,
+            timeout_secs=timeout_secs,
+            fail_open_on_unusable=True,
+        )
+        cfg = load_config(cfg_path, env={})
+        app = create_app(cfg)
+
+        http_resp = _asgi_request(app, "POST", "/v1/check", json_body=req_payload)
+        assert http_resp.status_code == 200
+        http_json = http_resp.json()
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        exit_code = cli_main(
+            ["--config", str(cfg_path), "check"],
+            stdin=io.StringIO(json.dumps(req_payload)),
+            stdout=stdout,
+            stderr=stderr,
+        )
+        assert exit_code == 0, stderr.getvalue()
+        stdio_json = json.loads(stdout.getvalue())
+
+    assert len(state.requests) == 4
+    assert _without_latency(http_json) == _without_latency(stdio_json)
+    parsed = CheckResponse.model_validate(http_json)
+    assert parsed.decision == Decision.MERGE
+    assert parsed.reason is None
+    assert parsed.quote is None
+    assert parsed.fallback_applied == "unusable_after_retry_merged"
+
+
+def test_paraphrased_hold_triggers_repair_retry_then_coerces_on_both_transports(
+    tmp_path: Path,
+) -> None:
+    req_payload = _website_pr_request()
+    bad_hold = {
+        "decision": "hold",
+        "reason": "reviewer_advised_against",
+        "quote_source": "review",
+        "quote_text": "reviewer felt this branch ought not be shipped",
+        "confidence": 0.91,
+    }
+
+    with fake_ollama_server(bad_hold) as (base_url, state):
+        cfg_path = _write_config(tmp_path, base_url, max_repair_retries=1)
+        cfg = load_config(cfg_path, env={})
+        app = create_app(cfg)
+
+        http_resp = _asgi_request(app, "POST", "/v1/check", json_body=req_payload)
+        assert http_resp.status_code == 200
+        http_json = http_resp.json()
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        exit_code = cli_main(
+            ["--config", str(cfg_path), "check"],
+            stdin=io.StringIO(json.dumps(req_payload)),
+            stdout=stdout,
+            stderr=stderr,
+        )
+        assert exit_code == 0, stderr.getvalue()
+        stdio_json = json.loads(stdout.getvalue())
+
+    # 1 initial call + 1 repair turn per transport = 4 calls total
+    assert len(state.requests) == 4
+    assert "validation failed" in state.requests[1]["messages"][-1]["content"].lower()
+    assert "validation failed" in state.requests[3]["messages"][-1]["content"].lower()
+    assert _without_latency(http_json) == _without_latency(stdio_json)
+    parsed = CheckResponse.model_validate(http_json)
+    assert parsed.decision == Decision.MERGE
+    assert parsed.reason is None
+    assert parsed.quote is None
+    assert parsed.fallback_applied == "invalid_hold_coerced_to_merge"
+
+
+def test_cross_source_rescue_works_without_retry_on_both_transports(tmp_path: Path) -> None:
+    req_payload = _website_pr_request()
+    # Quote comes uniquely from `request`, but model tagged `review`
+    mistagged_hold = {
+        "decision": "hold",
+        "reason": "off_request",
+        "quote_source": "review",
+        "quote_text": "Remove the pipeline spec files from this PR",
+        "confidence": 0.93,
+    }
+
+    with fake_ollama_server(mistagged_hold) as (base_url, state):
+        cfg_path = _write_config(tmp_path, base_url, allow_cross_source_rescue=True)
+        cfg = load_config(cfg_path, env={})
+        app = create_app(cfg)
+
+        http_resp = _asgi_request(app, "POST", "/v1/check", json_body=req_payload)
+        assert http_resp.status_code == 200
+        http_json = http_resp.json()
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        exit_code = cli_main(
+            ["--config", str(cfg_path), "check"],
+            stdin=io.StringIO(json.dumps(req_payload)),
+            stdout=stdout,
+            stderr=stderr,
+        )
+        assert exit_code == 0, stderr.getvalue()
+        stdio_json = json.loads(stdout.getvalue())
+
+    # Zero retries: 1 call per transport = 2 calls total
+    assert len(state.requests) == 2
+    assert _without_latency(http_json) == _without_latency(stdio_json)
+    parsed = CheckResponse.model_validate(http_json)
+    assert parsed.decision == Decision.HOLD
+    assert parsed.quote is not None
+    assert parsed.quote.source == QuoteSource.REQUEST
+    assert parsed.fallback_applied is None
 
 
 def test_serve_cli_binds_loopback_by_default(

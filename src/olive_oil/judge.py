@@ -17,7 +17,7 @@ from olive_oil.schema import (
     CheckResponse,
     Decision,
     HoldReason,
-    Quote,
+    QuoteSource,
     RawJudgeVerdict,
     Signal,
     TokenUsage,
@@ -53,6 +53,30 @@ SYSTEM_PROMPT = (
 class JudgeError(RuntimeError):
     """Raised when the inference backend fails or returns an unparseable response."""
 
+    def __init__(self, message: str, *, error_code: str = "judge_error") -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
+
+class MalformedHoldError(JudgeError):
+    """Raised when the judge returns valid JSON for a hold with invalid contract fields."""
+
+    def __init__(
+        self,
+        diagnostic: str,
+        *,
+        raw_content: str,
+        model: str,
+        tokens: TokenUsage,
+        latency_ms: int,
+    ) -> None:
+        super().__init__(diagnostic, error_code="malformed_hold")
+        self.diagnostic = diagnostic
+        self.raw_content = raw_content
+        self.model = model
+        self.tokens = tokens
+        self.latency_ms = latency_ms
+
 
 @dataclass(frozen=True, slots=True)
 class JudgeResult:
@@ -73,10 +97,66 @@ VerdictVerifier = Callable[
 ]
 
 
+def build_allowed_sections(request: CheckRequest) -> dict[QuoteSource, str]:
+    """Build the allowed input section texts keyed by QuoteSource.
+
+    Shared by prompt formatting and Stage C verbatim quote verification so
+    both operate on identical section strings (Ticket #4's normalizer can
+    supply its own section mapping directly to the verifier).
+    """
+    diff_lines: list[str] = []
+    if request.diff.sensitive_files:
+        diff_lines.append("sensitive_files: " + ", ".join(request.diff.sensitive_files))
+    for diff_file in request.diff.files:
+        rename = f" (from {diff_file.old_path})" if diff_file.old_path else ""
+        diff_lines.append(
+            f"- {diff_file.status} {diff_file.path}{rename} "
+            f"(+{diff_file.additions}/-{diff_file.deletions})"
+        )
+    if request.diff.patch_summary:
+        diff_lines.append(request.diff.patch_summary)
+
+    review_lines: list[str] = [f"verdict: {request.review.verdict}"]
+    if request.review.does_what_was_asked is not None:
+        review_lines.append(f"does_what_was_asked: {request.review.does_what_was_asked}")
+    if request.review.code_quality is not None:
+        review_lines.append(f"code_quality: {request.review.code_quality}")
+    for finding in request.review.findings:
+        evidence = f" [evidence: {finding.evidence}]" if finding.evidence else ""
+        review_lines.append(f"- [{finding.severity}] {finding.text}{evidence}")
+    if request.review.notes:
+        review_lines.append(f"notes: {request.review.notes}")
+
+    verify_text = ""
+    if request.verify is not None:
+        verify_text = (
+            f"command: {request.verify.command}\n"
+            f"exit_code: {request.verify.exit_code}\n"
+            f"{request.verify.output_tail}"
+        ).strip()
+
+    choices_text = ""
+    if request.choices:
+        choice_lines = [
+            f"- {c.topic}: chosen={c.chosen!r}; alternatives={c.alternatives!r}; reason={c.reason}"
+            for c in request.choices
+        ]
+        choices_text = "\n".join(choice_lines)
+
+    return {
+        QuoteSource.REQUEST: request.request,
+        QuoteSource.DIFF: "\n".join(diff_lines),
+        QuoteSource.REVIEW: "\n".join(review_lines),
+        QuoteSource.VERIFY: verify_text,
+        QuoteSource.CHOICES: choices_text,
+    }
+
+
 def _format_request_sections(request: CheckRequest, signals: Sequence[Signal]) -> str:
     """Format request payload sections into a deterministic user prompt."""
+    allowed = build_allowed_sections(request)
     sections: list[str] = [
-        f"## request\n{request.request}",
+        f"## request\n{allowed[QuoteSource.REQUEST]}",
     ]
 
     if signals:
@@ -93,49 +173,10 @@ def _format_request_sections(request: CheckRequest, signals: Sequence[Signal]) -
             step1_summary += "\nnotes: " + "; ".join(request.step1_checks.notes)
         sections.append(f"## step1_checks\n{step1_summary}")
 
-    diff_lines: list[str] = []
-    if request.diff.sensitive_files:
-        diff_lines.append("sensitive_files: " + ", ".join(request.diff.sensitive_files))
-    for diff_file in request.diff.files:
-        rename = f" (from {diff_file.old_path})" if diff_file.old_path else ""
-        diff_lines.append(
-            f"- {diff_file.status} {diff_file.path}{rename} "
-            f"(+{diff_file.additions}/-{diff_file.deletions})"
-        )
-    if request.diff.patch_summary:
-        diff_lines.append(request.diff.patch_summary)
-    sections.append("## diff\n" + ("\n".join(diff_lines) if diff_lines else "(empty)"))
-
-    review_lines: list[str] = [f"verdict: {request.review.verdict}"]
-    if request.review.does_what_was_asked is not None:
-        review_lines.append(f"does_what_was_asked: {request.review.does_what_was_asked}")
-    if request.review.code_quality is not None:
-        review_lines.append(f"code_quality: {request.review.code_quality}")
-    for finding in request.review.findings:
-        evidence = f" [evidence: {finding.evidence}]" if finding.evidence else ""
-        review_lines.append(f"- [{finding.severity}] {finding.text}{evidence}")
-    if request.review.notes:
-        review_lines.append(f"notes: {request.review.notes}")
-    sections.append("## review\n" + "\n".join(review_lines))
-
-    if request.verify is not None:
-        verify_text = (
-            f"command: {request.verify.command}\n"
-            f"exit_code: {request.verify.exit_code}\n"
-            f"{request.verify.output_tail}"
-        ).strip()
-        sections.append(f"## verify\n{verify_text}")
-    else:
-        sections.append("## verify\n(none)")
-
-    if request.choices:
-        choice_lines = [
-            f"- {c.topic}: chosen={c.chosen!r}; alternatives={c.alternatives!r}; reason={c.reason}"
-            for c in request.choices
-        ]
-        sections.append("## choices\n" + "\n".join(choice_lines))
-    else:
-        sections.append("## choices\n(none)")
+    sections.append("## diff\n" + (allowed[QuoteSource.DIFF] or "(empty)"))
+    sections.append("## review\n" + allowed[QuoteSource.REVIEW])
+    sections.append("## verify\n" + (allowed[QuoteSource.VERIFY] or "(none)"))
+    sections.append("## choices\n" + (allowed[QuoteSource.CHOICES] or "(none)"))
 
     return "\n\n".join(sections)
 
@@ -152,6 +193,54 @@ def build_judge_messages(
     ]
     messages.extend(extra_messages)
     return messages
+
+
+def _try_build_malformed_hold_error(
+    *,
+    raw_content: str,
+    model: str,
+    tokens: TokenUsage,
+    latency_ms: int,
+) -> MalformedHoldError | None:
+    """Return a targeted MalformedHoldError when JSON represents a malformed hold verdict."""
+    try:
+        parsed = json.loads(raw_content)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(parsed, dict) or parsed.get("decision") != Decision.HOLD.value:
+        return None
+
+    canonical_reasons = [r.value for r in HoldReason]
+    allowed_sources = [s.value for s in QuoteSource]
+    reason = parsed.get("reason")
+    quote_source = parsed.get("quote_source")
+
+    if not isinstance(reason, str) or reason not in canonical_reasons:
+        diagnostic = (
+            f"Validation failed: `reason` {reason!r} is not one of the 5 canonical hold reasons "
+            f"({', '.join(canonical_reasons)}). Provide a valid reason with a verbatim quote, "
+            "or return `decision: merge`."
+        )
+    elif not isinstance(quote_source, str) or quote_source not in allowed_sources:
+        diagnostic = (
+            f"Validation failed: `quote_source` {quote_source!r} must be one of "
+            f"({', '.join(allowed_sources)}). Copy an exact contiguous substring from an "
+            "allowed section, or return `decision: merge`."
+        )
+    else:
+        diagnostic = (
+            "Validation failed: hold verdict JSON was malformed. Return valid fields "
+            "(decision, reason, quote_source, quote_text, confidence) with a verbatim quote, "
+            "or return `decision: merge`."
+        )
+
+    return MalformedHoldError(
+        diagnostic,
+        raw_content=raw_content,
+        model=model,
+        tokens=tokens,
+        latency_ms=latency_ms,
+    )
 
 
 class JudgeClient:
@@ -180,6 +269,14 @@ class JudgeClient:
         try:
             verdict = RawJudgeVerdict.model_validate_json(raw_content)
         except ValidationError as exc:
+            malformed = _try_build_malformed_hold_error(
+                raw_content=raw_content,
+                model=model,
+                tokens=tokens,
+                latency_ms=latency_ms,
+            )
+            if malformed is not None:
+                raise malformed from exc
             raise JudgeError(f"Judge returned schema-invalid JSON: {exc}") from exc
 
         return JudgeResult(
@@ -332,26 +429,6 @@ class CheckHandler:
         if self._verdict_verifier is not None:
             return self._verdict_verifier(request, signals, client, effective_config, messages)
 
-        result = client.judge(messages)
-        verdict = result.verdict
-        quote: Quote | None = None
-        if (
-            verdict.decision == Decision.HOLD
-            and verdict.quote_source is not None
-            and verdict.quote_text is not None
-        ):
-            quote = Quote(source=verdict.quote_source, text=verdict.quote_text)
+        from olive_oil.verify import verify_with_retry
 
-        return CheckResponse(
-            schema_version=1,
-            decision=verdict.decision,
-            reason=verdict.reason if verdict.decision == Decision.HOLD else None,
-            quote=quote,
-            confidence=verdict.confidence,
-            model=result.model,
-            signals=signals,
-            latency_ms=result.latency_ms,
-            tokens=result.tokens,
-            cost_microusd=0,
-            fallback_applied=None,
-        )
+        return verify_with_retry(request, signals, client, effective_config, messages)
