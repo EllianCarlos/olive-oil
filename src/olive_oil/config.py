@@ -138,6 +138,16 @@ class TrainingConfig(BaseModel):
     hf_private: bool = True
 
 
+class EarlyExitConfig(BaseModel):
+    """Optional CPU early-exit cascade router configuration (disabled by default)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    max_hold_probability: float = Field(default=0.02, ge=0.0, le=1.0)
+    model_path: str = ""
+
+
 class BenchmarkConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -157,6 +167,7 @@ class OliveOilConfig(BaseModel):
     signals: SignalsConfig = Field(default_factory=SignalsConfig)
     fewshot: FewShotConfig = Field(default_factory=FewShotConfig)
     training: TrainingConfig = Field(default_factory=TrainingConfig)
+    early_exit: EarlyExitConfig = Field(default_factory=EarlyExitConfig)
     benchmark: BenchmarkConfig = Field(default_factory=BenchmarkConfig)
     repos: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
