@@ -11,6 +11,14 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+DAY1_CANDIDATE_MODELS: tuple[str, ...] = (
+    "atla/selene-mini",
+    "Flow-Judge-v0.1",
+    "ibm/granite3.3-guardian:8b",
+    "qwen3.5:4b",
+    "qwen2.5-coder:3b-instruct-q8_0",
+)
+
 
 class StorageConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -105,6 +113,18 @@ class SignalsConfig(BaseModel):
     secret_values: SecretValuesSignalConfig = Field(default_factory=SecretValuesSignalConfig)
 
 
+class FewShotConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    embedding_model: str = "qwen3-embedding:0.6b"
+    top_k: int = Field(default=3, ge=0, le=20)
+    max_tokens: int = Field(default=350, ge=0)
+    min_similarity: float = Field(default=0.1, ge=-1.0, le=1.0)
+    bank_path: str = ""
+    prompt_bundle_path: str = ""
+
+
 class TrainingConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -128,6 +148,12 @@ class EarlyExitConfig(BaseModel):
     model_path: str = ""
 
 
+class BenchmarkConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    candidates: list[str] = Field(default_factory=lambda: list(DAY1_CANDIDATE_MODELS))
+
+
 class OliveOilConfig(BaseModel):
     """Top-level configuration model loaded from TOML + env overrides."""
 
@@ -139,8 +165,10 @@ class OliveOilConfig(BaseModel):
     normalizer: NormalizerConfig = Field(default_factory=NormalizerConfig)
     verifier: VerifierConfig = Field(default_factory=VerifierConfig)
     signals: SignalsConfig = Field(default_factory=SignalsConfig)
+    fewshot: FewShotConfig = Field(default_factory=FewShotConfig)
     training: TrainingConfig = Field(default_factory=TrainingConfig)
     early_exit: EarlyExitConfig = Field(default_factory=EarlyExitConfig)
+    benchmark: BenchmarkConfig = Field(default_factory=BenchmarkConfig)
     repos: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
     def for_repo(self, repo: str | None) -> OliveOilConfig:
@@ -168,6 +196,9 @@ _ENV_ALIASES: dict[str, tuple[str, ...]] = {
     "OLIVE_OIL_INFERENCE_NUM_CTX": ("inference", "num_ctx"),
     "OLIVE_OIL_INFERENCE_API_KEY": ("inference", "api_key"),
     "OLIVE_OIL_FAIL_OPEN": ("verifier", "fail_open_on_unusable"),
+    "OLIVE_OIL_FEWSHOT_EMBEDDING_MODEL": ("fewshot", "embedding_model"),
+    "OLIVE_OIL_FEWSHOT_BANK_PATH": ("fewshot", "bank_path"),
+    "OLIVE_OIL_FEWSHOT_PROMPT_BUNDLE_PATH": ("fewshot", "prompt_bundle_path"),
 }
 
 

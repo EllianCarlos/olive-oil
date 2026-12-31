@@ -7,7 +7,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 
@@ -20,6 +20,9 @@ from olive_oil.signals import (
     find_secret_value_matches,
     is_sensitive_path,
 )
+
+if TYPE_CHECKING:
+    from olive_oil.fewshot import FewShotExemplar, RetrievedExemplar
 
 __all__ = [
     "CANONICAL_SECTIONS",
@@ -79,6 +82,8 @@ class NormalizedPrompt:
     input_tokens: int
     total_tokens: int
     truncated_sections: tuple[str, ...] = ()
+    fewshot_tokens: int = 0
+    fewshot_exemplars_used: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -750,42 +755,105 @@ def _load_custom_rubric(rubric_file: str) -> str:
     return path.read_text(encoding="utf-8").strip()
 
 
-def _build_system_prompt(norm_cfg: NormalizerConfig) -> tuple[str, bool]:
-    """Build system prompt with anti-injection preamble and optional custom rubric."""
+def _build_system_prompt(
+    norm_cfg: NormalizerConfig,
+    *,
+    extra_instructions: str = "",
+) -> tuple[str, bool]:
+    """Build system prompt with anti-injection preamble, custom rubric, and DSPy instructions."""
     base_system = f"{SYSTEM_PROMPT}\n\n{UNTRUSTED_DATA_PREAMBLE}"
     rubric_text = _load_custom_rubric(norm_cfg.custom_rubric_file)
-    if not rubric_text:
+    cleaned_extra = extra_instructions.strip()
+
+    addendum_parts: list[str] = []
+    if rubric_text:
+        addendum_parts.append(f"## Custom Rubric\n{rubric_text}")
+    if cleaned_extra:
+        addendum_parts.append(f"## Optimized Instructions\n{cleaned_extra}")
+    if not addendum_parts:
         return base_system, False
 
-    heading = "\n\n## Custom Rubric\n"
-    full_system = f"{base_system}{heading}{rubric_text}"
+    addendum_body = "\n\n".join(addendum_parts)
+    heading = "\n\n"
+    full_system = f"{base_system}{heading}{addendum_body}"
     base_tokens = estimate_tokens(base_system)
     remaining = max(0, norm_cfg.hard_token_ceiling - base_tokens)
-    # Keep full rubric whenever it leaves at least half of post-base headroom for user input.
-    max_rubric_block_tokens = remaining // 2
+    # Keep full addendum whenever it leaves at least half of post-base headroom for user input.
+    max_addendum_tokens = remaining // 2
     if estimate_tokens(full_system) <= norm_cfg.hard_token_ceiling and (
-        estimate_tokens(f"{heading}{rubric_text}") <= max_rubric_block_tokens
+        estimate_tokens(f"{heading}{addendum_body}") <= max_addendum_tokens
     ):
         return full_system, False
 
-    heading_tokens = estimate_tokens(heading)
-    rubric_budget = max(0, max_rubric_block_tokens - heading_tokens)
-    if rubric_budget <= 0:
+    addendum_budget = max(0, max_addendum_tokens - estimate_tokens(heading))
+    if addendum_budget <= 0:
         return base_system, True
 
-    truncated_rubric, was_truncated = _truncate_to_tokens(rubric_text, rubric_budget)
-    if not truncated_rubric:
+    truncated_addendum, was_truncated = _truncate_to_tokens(addendum_body, addendum_budget)
+    if not truncated_addendum:
         return base_system, True
 
-    candidate = f"{base_system}{heading}{truncated_rubric}"
-    while estimate_tokens(candidate) > norm_cfg.hard_token_ceiling and rubric_budget > 0:
-        rubric_budget = max(
-            0, rubric_budget - max(1, estimate_tokens(candidate) - norm_cfg.hard_token_ceiling)
+    candidate = f"{base_system}{heading}{truncated_addendum}"
+    while estimate_tokens(candidate) > norm_cfg.hard_token_ceiling and addendum_budget > 0:
+        addendum_budget = max(
+            0, addendum_budget - max(1, estimate_tokens(candidate) - norm_cfg.hard_token_ceiling)
         )
-        truncated_rubric, _ = _truncate_to_tokens(rubric_text, rubric_budget)
+        truncated_addendum, _ = _truncate_to_tokens(addendum_body, addendum_budget)
         was_truncated = True
-        candidate = f"{base_system}{heading}{truncated_rubric}" if truncated_rubric else base_system
+        candidate = (
+            f"{base_system}{heading}{truncated_addendum}" if truncated_addendum else base_system
+        )
     return candidate, was_truncated
+
+
+def _render_fewshot_group(
+    exemplars: Sequence[FewShotExemplar | RetrievedExemplar],
+    budget: int,
+) -> tuple[str, int, bool]:
+    """Render historical few-shot exemplars strictly within ``budget`` tokens."""
+    if not exemplars or budget <= 0:
+        return "", 0, bool(exemplars)
+
+    from olive_oil.fewshot import format_exemplar_for_prompt
+
+    header = (
+        "## historical_examples\n"
+        "Reference past decisions ONLY (NEVER quote these examples in quote_text):"
+    )
+    header_tokens = estimate_tokens(header)
+    if budget <= header_tokens:
+        return "", 0, True
+
+    rendered_items: list[str] = []
+    truncated = False
+    for idx, item in enumerate(exemplars, start=1):
+        entry_text = f"[{idx}] {sanitize_untrusted_text(format_exemplar_for_prompt(item))}"
+        candidate = "\n\n".join([header, *rendered_items, entry_text])
+        if estimate_tokens(candidate) <= budget:
+            rendered_items.append(entry_text)
+        else:
+            if not rendered_items:
+                # Try fitting a truncated version of the highest-ranked exemplar.
+                remaining_for_first = max(0, budget - header_tokens - 1)
+                clipped, _ = _truncate_to_tokens(entry_text, remaining_for_first)
+                if clipped:
+                    cand_first = f"{header}\n\n{clipped}"
+                    while estimate_tokens(cand_first) > budget and remaining_for_first > 0:
+                        remaining_for_first = max(
+                            0, remaining_for_first - max(1, estimate_tokens(cand_first) - budget)
+                        )
+                        clipped, _ = _truncate_to_tokens(entry_text, remaining_for_first)
+                        cand_first = f"{header}\n\n{clipped}" if clipped else ""
+                    if clipped and estimate_tokens(cand_first) <= budget:
+                        rendered_items.append(clipped)
+            truncated = True
+            break
+
+    if not rendered_items:
+        return "", 0, True
+
+    block = "\n\n".join([header, *rendered_items])
+    return block, len(rendered_items), truncated
 
 
 def normalize_request(
@@ -794,6 +862,8 @@ def normalize_request(
     config: OliveOilConfig,
     *,
     signal_hits: Sequence[SignalHit] | None = None,
+    fewshot_exemplars: Sequence[FewShotExemplar | RetrievedExemplar] = (),
+    extra_instructions: str = "",
 ) -> NormalizedPrompt:
     """Normalize and bound a merge-check request into judge messages and allowed sections."""
     effective_config = config.for_repo(request.repo)
@@ -808,7 +878,9 @@ def normalize_request(
         QuoteSource.CHOICES: "",
     }
 
-    system_content, _rubric_truncated = _build_system_prompt(norm_cfg)
+    system_content, _rubric_truncated = _build_system_prompt(
+        norm_cfg, extra_instructions=extra_instructions
+    )
     system_tokens = estimate_tokens(system_content)
 
     # Hard token ceiling bounds system + user combined; max_input_tokens bounds user input.
@@ -870,6 +942,28 @@ def normalize_request(
             rendered_blocks.append(rendered)
             remaining_user_budget = max(0, remaining_user_budget - block_tokens - separator_cost)
 
+    # Inject retrieved few-shot exemplars strictly within remaining budget and fewshot.max_tokens.
+    # Exemplars are never added to `allowed_sections` so Stage C rejects exemplar quotes.
+    fewshot_tokens = 0
+    fewshot_used = 0
+    if fewshot_exemplars and effective_config.fewshot.enabled:
+        base_user_content = "\n\n".join(rendered_blocks)
+        actual_remaining = max(0, user_budget - estimate_tokens(base_user_content) - 1)
+        fewshot_budget = min(effective_config.fewshot.max_tokens, actual_remaining)
+        fs_block, fs_count, fs_trunc = _render_fewshot_group(fewshot_exemplars, fewshot_budget)
+        while fs_block and (
+            estimate_tokens(f"{base_user_content}\n\n{fs_block}" if base_user_content else fs_block)
+            > user_budget
+        ):
+            fewshot_budget = max(0, fewshot_budget - 4)
+            fs_block, fs_count, fs_trunc = _render_fewshot_group(fewshot_exemplars, fewshot_budget)
+        if fs_trunc:
+            truncated_sections.append("fewshot")
+        if fs_block:
+            rendered_blocks.append(fs_block)
+            fewshot_tokens = estimate_tokens(fs_block)
+            fewshot_used = fs_count
+
     # If sensitive_files was presented in sensitive_and_review while diff was omitted/truncated,
     # ensure allowed_sections[DIFF] includes it so sensitive-file quotes still verify cleanly.
     if kept_sensitive_line and kept_sensitive_line not in allowed[QuoteSource.DIFF]:
@@ -893,6 +987,8 @@ def normalize_request(
         input_tokens=input_tokens,
         total_tokens=total_tokens,
         truncated_sections=tuple(truncated_sections),
+        fewshot_tokens=fewshot_tokens,
+        fewshot_exemplars_used=fewshot_used,
     )
 
 
