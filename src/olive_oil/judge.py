@@ -27,6 +27,7 @@ from olive_oil.schema import (
 from olive_oil.signals import SignalHit, detect_signal_hits
 
 if TYPE_CHECKING:
+    from olive_oil.router import EarlyExitRouter
     from olive_oil.shadow import ShadowMode, ShadowRunner
     from olive_oil.verify import VerificationTelemetry
 
@@ -432,6 +433,7 @@ class CheckHandler:
         shadow_runner: ShadowRunner | None = None,
         shadow_mode: ShadowMode = "live",
         shadow_async: bool = True,
+        early_exit_router: EarlyExitRouter | None = None,
     ) -> None:
         self.config = config
         self._signal_detector = signal_detector
@@ -441,6 +443,31 @@ class CheckHandler:
         self._shadow_runner = shadow_runner
         self._shadow_mode: ShadowMode = shadow_mode
         self._shadow_async = shadow_async
+        self._early_exit_router = early_exit_router
+        self._router_cache: dict[str, EarlyExitRouter] = {}
+
+    def _resolve_early_exit_router(
+        self, effective_config: OliveOilConfig
+    ) -> EarlyExitRouter | None:
+        if self._early_exit_router is not None:
+            return self._early_exit_router
+        cache_key = effective_config.early_exit.model_path.strip()
+        cached = self._router_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        from olive_oil.router import EarlyExitRouter
+
+        try:
+            router = EarlyExitRouter.from_config(effective_config.early_exit)
+        except (OSError, ValueError, ValidationError):
+            logger.warning(
+                "Failed to load early-exit router model '%s'; routing safely to Stage B",
+                cache_key,
+                exc_info=True,
+            )
+            return None
+        self._router_cache[cache_key] = router
+        return router
 
     @property
     def shadow_runner(self) -> ShadowRunner | None:
@@ -463,6 +490,7 @@ class CheckHandler:
         """Execute a merge-check request and return both response and Stage C telemetry."""
         from olive_oil.verify import VerificationTelemetry, verify_with_retry_detailed
 
+        check_start = time.perf_counter()
         effective_config = self.config.for_repo(request.repo)
         if self._signal_detector is not None:
             signal_hits: list[SignalHit] | None = None
@@ -471,10 +499,11 @@ class CheckHandler:
             signal_hits = detect_signal_hits(request, effective_config)
             signals = _deduplicate_signal_hits(signal_hits)
 
-        allowed_sections: dict[QuoteSource, str] | None = None
-        if self._prompt_builder is not None:
-            messages = self._prompt_builder(request, signals, effective_config)
-        else:
+        def _build_prompt_and_sections() -> tuple[
+            list[dict[str, str]], dict[QuoteSource, str] | None
+        ]:
+            if self._prompt_builder is not None:
+                return self._prompt_builder(request, signals, effective_config), None
             from olive_oil.normalize import normalize_request
 
             normalized = normalize_request(
@@ -483,9 +512,60 @@ class CheckHandler:
                 effective_config,
                 signal_hits=signal_hits,
             )
-            messages = normalized.messages
-            allowed_sections = normalized.allowed_sections
+            return normalized.messages, normalized.allowed_sections
 
+        def _dispatch_shadow(
+            active_response: CheckResponse,
+            prompt_messages: Sequence[dict[str, str]],
+            sections: dict[QuoteSource, str] | None,
+        ) -> None:
+            if not effective_config.inference.shadow_model.strip():
+                return
+            try:
+                if self._shadow_runner is None:
+                    from olive_oil.shadow import ShadowRunner
+
+                    self._shadow_runner = ShadowRunner()
+                self._shadow_runner.dispatch(
+                    request=request,
+                    active_response=active_response,
+                    signals=signals,
+                    messages=prompt_messages,
+                    allowed_sections=sections,
+                    effective_config=effective_config,
+                    mode=self._shadow_mode if shadow_mode is None else shadow_mode,
+                    async_execution=self._shadow_async if shadow_async is None else shadow_async,
+                    http_client=self._http_client,
+                    verdict_verifier=self._verdict_verifier,
+                )
+            except Exception:
+                logger.warning("Failed to dispatch shadow execution", exc_info=True)
+
+        # Optional early-exit cascade router (strictly disabled by default).
+        if effective_config.early_exit.enabled:
+            router = self._resolve_early_exit_router(effective_config)
+            if router is not None:
+                router_decision = router.decide(
+                    request,
+                    signals,
+                    max_hold_probability=effective_config.early_exit.max_hold_probability,
+                )
+                if router_decision.should_early_exit:
+                    elapsed_ms = max(0, int((time.perf_counter() - check_start) * 1000))
+                    early_response = router.build_early_exit_response(
+                        router_decision,
+                        total_latency_ms=elapsed_ms,
+                    )
+                    early_telemetry = VerificationTelemetry(
+                        hold_attempted_on_first_pass=False,
+                        first_pass_quote_valid=True,
+                    )
+                    if effective_config.inference.shadow_model.strip():
+                        shadow_messages, shadow_sections = _build_prompt_and_sections()
+                        _dispatch_shadow(early_response, shadow_messages, shadow_sections)
+                    return early_response, early_telemetry
+
+        messages, allowed_sections = _build_prompt_and_sections()
         client = JudgeClient(effective_config.inference, http_client=self._http_client)
 
         if self._verdict_verifier is not None:
@@ -507,27 +587,7 @@ class CheckHandler:
                 allowed_sections=allowed_sections,
             )
 
-        if effective_config.inference.shadow_model.strip():
-            try:
-                if self._shadow_runner is None:
-                    from olive_oil.shadow import ShadowRunner
-
-                    self._shadow_runner = ShadowRunner()
-                self._shadow_runner.dispatch(
-                    request=request,
-                    active_response=response,
-                    signals=signals,
-                    messages=messages,
-                    allowed_sections=allowed_sections,
-                    effective_config=effective_config,
-                    mode=self._shadow_mode if shadow_mode is None else shadow_mode,
-                    async_execution=self._shadow_async if shadow_async is None else shadow_async,
-                    http_client=self._http_client,
-                    verdict_verifier=self._verdict_verifier,
-                )
-            except Exception:
-                logger.warning("Failed to dispatch shadow execution", exc_info=True)
-
+        _dispatch_shadow(response, messages, allowed_sections)
         return response, telemetry
 
     def check(

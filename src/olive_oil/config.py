@@ -118,6 +118,16 @@ class TrainingConfig(BaseModel):
     hf_private: bool = True
 
 
+class EarlyExitConfig(BaseModel):
+    """Optional CPU early-exit cascade router configuration (disabled by default)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    max_hold_probability: float = Field(default=0.02, ge=0.0, le=1.0)
+    model_path: str = ""
+
+
 class OliveOilConfig(BaseModel):
     """Top-level configuration model loaded from TOML + env overrides."""
 
@@ -130,6 +140,7 @@ class OliveOilConfig(BaseModel):
     verifier: VerifierConfig = Field(default_factory=VerifierConfig)
     signals: SignalsConfig = Field(default_factory=SignalsConfig)
     training: TrainingConfig = Field(default_factory=TrainingConfig)
+    early_exit: EarlyExitConfig = Field(default_factory=EarlyExitConfig)
     repos: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
     def for_repo(self, repo: str | None) -> OliveOilConfig:

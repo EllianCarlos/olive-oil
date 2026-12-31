@@ -28,6 +28,9 @@ def test_example_toml_loads_cleanly() -> None:
         "docs/examples/**",
     ]
     assert cfg.training.hf_private is True
+    assert cfg.early_exit.enabled is False
+    assert cfg.early_exit.max_hold_probability == 0.02
+    assert cfg.early_exit.model_path == ""
     assert "EllianCarlos/pizza-delivery" in cfg.repos
 
 
@@ -40,6 +43,9 @@ def test_load_config_uses_defaults_when_no_file_exists(tmp_path: Path) -> None:
     assert cfg.inference.backend == "ollama"
     assert cfg.server.host == "127.0.0.1"
     assert cfg.server.port == 8787
+    assert cfg.early_exit.enabled is False
+    assert cfg.early_exit.max_hold_probability == 0.02
+    assert cfg.early_exit.model_path == ""
 
 
 def test_load_config_precedence_cli_over_env_over_default(tmp_path: Path) -> None:
@@ -157,3 +163,45 @@ exclude_paths = ["custom/sandbox.rs"]
     other = base.for_repo("owner/other-repo")
     assert other.verifier.fail_open_on_unusable is True
     assert other.normalizer.section_budgets.diff == 850
+
+
+def test_early_exit_config_toml_env_and_per_repo_overrides(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "olive-oil.toml"
+    cfg_file.write_text(
+        """
+[early_exit]
+enabled = false
+max_hold_probability = 0.02
+model_path = ""
+
+[repos."owner/high-volume".early_exit]
+enabled = true
+max_hold_probability = 0.015
+model_path = "/models/router.json"
+""",
+        encoding="utf-8",
+    )
+
+    base = load_config(cfg_file, env={})
+    assert base.early_exit.enabled is False
+    assert base.early_exit.max_hold_probability == 0.02
+    assert base.early_exit.model_path == ""
+
+    repo_cfg = base.for_repo("owner/high-volume")
+    assert repo_cfg.early_exit.enabled is True
+    assert repo_cfg.early_exit.max_hold_probability == 0.015
+    assert repo_cfg.early_exit.model_path == "/models/router.json"
+    # Base remains strictly disabled.
+    assert base.early_exit.enabled is False
+
+    env_cfg = load_config(
+        cfg_file,
+        env={
+            "OLIVE_OIL__EARLY_EXIT__ENABLED": "true",
+            "OLIVE_OIL__EARLY_EXIT__MAX_HOLD_PROBABILITY": "0.01",
+            "OLIVE_OIL__EARLY_EXIT__MODEL_PATH": "/tmp/custom-router.json",
+        },
+    )
+    assert env_cfg.early_exit.enabled is True
+    assert env_cfg.early_exit.max_hold_probability == 0.01
+    assert env_cfg.early_exit.model_path == "/tmp/custom-router.json"
