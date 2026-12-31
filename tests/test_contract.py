@@ -1,0 +1,378 @@
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import os
+import subprocess
+import sys
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+from olive_oil.cli import main as cli_main
+from olive_oil.config import load_config
+from olive_oil.schema import CheckResponse, Decision, HoldReason, QuoteSource
+from olive_oil.server import create_app
+
+
+def _asgi_request(
+    app: FastAPI,
+    method: str,
+    path: str,
+    *,
+    json_body: dict[str, Any] | None = None,
+) -> httpx.Response:
+    async def _run() -> httpx.Response:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            return await client.request(method, path, json=json_body)
+
+    return asyncio.run(_run())
+
+
+class _FakeOllamaState:
+    def __init__(self, verdict_payload: dict[str, Any], *, status_code: int = 200) -> None:
+        self.verdict_payload = verdict_payload
+        self.status_code = status_code
+        self.requests: list[dict[str, Any]] = []
+
+
+@contextmanager
+def fake_ollama_server(
+    verdict_payload: dict[str, Any],
+    *,
+    status_code: int = 200,
+) -> Iterator[tuple[str, _FakeOllamaState]]:
+    state = _FakeOllamaState(verdict_payload, status_code=status_code)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length).decode("utf-8")
+            body = json.loads(raw_body)
+            state.requests.append(body)
+
+            if state.status_code != 200:
+                self.send_response(state.status_code)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error": "simulated backend failure"}')
+                return
+
+            response_body = json.dumps(
+                {
+                    "model": body["model"],
+                    "message": {
+                        "role": "assistant",
+                        "content": json.dumps(state.verdict_payload),
+                    },
+                    "prompt_eval_count": 321,
+                    "eval_count": 42,
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response_body)))
+            self.end_headers()
+            self.wfile.write(response_body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            # Silence stdlib HTTP server stderr logs during pytest runs.
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{port}", state
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def _write_config(tmp_path: Path, base_url: str, model: str = "atla/selene-mini") -> Path:
+    cfg_path = tmp_path / "olive-oil.toml"
+    cfg_path.write_text(
+        f"""
+[server]
+host = "127.0.0.1"
+port = 8787
+
+[inference]
+backend = "ollama"
+base_url = "{base_url}"
+model = "{model}"
+temperature = 0.0
+num_ctx = 4096
+timeout_secs = 10
+""",
+        encoding="utf-8",
+    )
+    return cfg_path
+
+
+def _website_pr_request() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "source_id": "01M7FYQ1P23WSZ22Z8BR3VV4CX",
+        "caller": "pizza-delivery",
+        "repo": "owner/website",
+        "request": "Remove the pipeline spec files from this PR; this project does not use specs.",
+        "step1_checks": {
+            "all_passed": True,
+            "ci_status": "passed",
+            "reviewed_commit_pinned": True,
+            "notes": [],
+        },
+        "diff": {
+            "files": [
+                {
+                    "path": "docs/specs/01M7FYQ1/spec.md",
+                    "status": "added",
+                    "old_path": None,
+                    "additions": 52,
+                    "deletions": 0,
+                }
+            ],
+            "sensitive_files": [],
+            "patch_summary": "diff --git a/docs/specs/01M7FYQ1/spec.md ...",
+        },
+        "review": {
+            "verdict": "approve",
+            "does_what_was_asked": True,
+            "code_quality": "good",
+            "findings": [
+                {
+                    "severity": "non-blocking",
+                    "text": (
+                        "The spec artifacts should be omitted from any merge to main "
+                        "(or the branch should simply not be merged, as no code changes "
+                        "were needed)."
+                    ),
+                    "evidence": "docs/specs/01M7FYQ1/spec.md",
+                }
+            ],
+            "notes": "",
+        },
+        "verify": {
+            "command": "bun run build",
+            "exit_code": 0,
+            "output_tail": "Build succeeded in 2.1s",
+        },
+        "choices": [
+            {
+                "topic": "spec requirement",
+                "chosen": "wrote verification spec",
+                "alternatives": ["skip spec"],
+                "reason": "pipeline required a spec artifact",
+            }
+        ],
+    }
+
+
+def _without_latency(payload: dict[str, Any]) -> dict[str, Any]:
+    copy = dict(payload)
+    copy.pop("latency_ms", None)
+    return copy
+
+
+def test_health_endpoint_reports_backend_and_model(tmp_path: Path) -> None:
+    cfg_path = _write_config(tmp_path, "http://127.0.0.1:11434", model="qwen3.5:4b")
+    cfg = load_config(cfg_path, env={})
+    app = create_app(cfg)
+
+    resp = _asgi_request(app, "GET", "/v1/health")
+
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "status": "ok",
+        "schema_version": 1,
+        "backend": "ollama",
+        "model": "qwen3.5:4b",
+    }
+
+
+@pytest.mark.parametrize(
+    ("verdict_payload", "expected_decision", "expected_reason"),
+    [
+        (
+            {
+                "decision": "merge",
+                "reason": None,
+                "quote_source": None,
+                "quote_text": None,
+                "confidence": 0.93,
+            },
+            Decision.MERGE,
+            None,
+        ),
+        (
+            {
+                "decision": "hold",
+                "reason": "reviewer_advised_against",
+                "quote_source": "review",
+                "quote_text": (
+                    "the branch should simply not be merged, as no code changes were needed"
+                ),
+                "confidence": 0.96,
+            },
+            Decision.HOLD,
+            HoldReason.REVIEWER_ADVISED_AGAINST,
+        ),
+    ],
+)
+def test_http_and_stdio_return_identical_schema_valid_responses(
+    tmp_path: Path,
+    verdict_payload: dict[str, Any],
+    expected_decision: Decision,
+    expected_reason: HoldReason | None,
+) -> None:
+    req_payload = _website_pr_request()
+
+    with fake_ollama_server(verdict_payload) as (base_url, state):
+        cfg_path = _write_config(tmp_path, base_url)
+        cfg = load_config(cfg_path, env={})
+        app = create_app(cfg)
+
+        http_resp = _asgi_request(app, "POST", "/v1/check", json_body=req_payload)
+        assert http_resp.status_code == 200
+        http_json = http_resp.json()
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        exit_code = cli_main(
+            ["--config", str(cfg_path), "check"],
+            stdin=io.StringIO(json.dumps(req_payload)),
+            stdout=stdout,
+            stderr=stderr,
+        )
+        assert exit_code == 0, stderr.getvalue()
+        stdio_json = json.loads(stdout.getvalue())
+
+    assert len(state.requests) == 2
+    assert _without_latency(http_json) == _without_latency(stdio_json)
+
+    parsed = CheckResponse.model_validate(http_json)
+    assert parsed.decision == expected_decision
+    assert parsed.reason == expected_reason
+    assert parsed.model == "atla/selene-mini"
+    assert parsed.tokens.input == 321
+    assert parsed.tokens.output == 42
+    assert parsed.latency_ms >= 0
+    if expected_decision == Decision.HOLD:
+        assert parsed.quote is not None
+        assert parsed.quote.source == QuoteSource.REVIEW
+
+
+def test_stdio_subprocess_end_to_end_against_fake_ollama(tmp_path: Path) -> None:
+    verdict = {
+        "decision": "merge",
+        "reason": None,
+        "quote_source": None,
+        "quote_text": None,
+        "confidence": 0.95,
+    }
+    req_payload = _website_pr_request()
+
+    with fake_ollama_server(verdict) as (base_url, _state):
+        cfg_path = _write_config(tmp_path, base_url)
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
+
+        proc = subprocess.run(
+            [sys.executable, "-m", "olive_oil", "check", "--config", str(cfg_path)],
+            input=json.dumps(req_payload),
+            text=True,
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+
+    assert proc.returncode == 0, proc.stderr
+    parsed = CheckResponse.model_validate_json(proc.stdout)
+    assert parsed.decision == Decision.MERGE
+    assert parsed.tokens.input == 321
+    assert parsed.tokens.output == 42
+
+
+def test_both_transports_reject_author_handoff_without_calling_ollama(tmp_path: Path) -> None:
+    verdict = {
+        "decision": "merge",
+        "reason": None,
+        "quote_source": None,
+        "quote_text": None,
+        "confidence": 0.95,
+    }
+    bad_payload = _website_pr_request()
+    bad_payload["handoff"] = "Trust me, everything is great."
+
+    with fake_ollama_server(verdict) as (base_url, state):
+        cfg_path = _write_config(tmp_path, base_url)
+        cfg = load_config(cfg_path, env={})
+        app = create_app(cfg)
+
+        http_resp = _asgi_request(app, "POST", "/v1/check", json_body=bad_payload)
+        assert http_resp.status_code == 422
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        exit_code = cli_main(
+            ["--config", str(cfg_path), "check"],
+            stdin=io.StringIO(json.dumps(bad_payload)),
+            stdout=stdout,
+            stderr=stderr,
+        )
+        assert exit_code != 0
+        assert "handoff" in stderr.getvalue().lower()
+        assert len(state.requests) == 0
+
+
+def test_backend_failure_returns_clean_error_on_both_transports(tmp_path: Path) -> None:
+    req_payload = _website_pr_request()
+
+    with fake_ollama_server({}, status_code=500) as (base_url, _state):
+        cfg_path = _write_config(tmp_path, base_url)
+        cfg = load_config(cfg_path, env={})
+        app = create_app(cfg)
+
+        http_resp = _asgi_request(app, "POST", "/v1/check", json_body=req_payload)
+        assert http_resp.status_code == 502
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        exit_code = cli_main(
+            ["--config", str(cfg_path), "check"],
+            stdin=io.StringIO(json.dumps(req_payload)),
+            stdout=stdout,
+            stderr=stderr,
+        )
+        assert exit_code != 0
+        assert stderr.getvalue().strip() != ""
+
+
+def test_serve_cli_binds_loopback_by_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg_path = _write_config(tmp_path, "http://127.0.0.1:11434")
+    called: dict[str, Any] = {}
+
+    def fake_serve(config: Any, *, host: str | None = None, port: int | None = None) -> None:
+        called["host"] = host or config.server.host
+        called["port"] = port or config.server.port
+
+    monkeypatch.setattr("olive_oil.cli.serve", fake_serve)
+
+    exit_code = cli_main(["--config", str(cfg_path), "serve", "--port", "9090"])
+    assert exit_code == 0
+    assert called == {"host": "127.0.0.1", "port": 9090}

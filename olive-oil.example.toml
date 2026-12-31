@@ -1,0 +1,67 @@
+# Olive Oil configuration template.
+# Copy to ~/.config/olive-oil/olive-oil.toml or pass via --config / OLIVE_OIL_CONFIG.
+
+[storage]
+data_dir = "/path/to/olive-oil-data"   # Any disk with >= 20 GiB free
+hf_cache_dir = "/path/to/olive-oil-data/hf-cache"
+
+[server]
+host = "127.0.0.1"
+port = 8787
+
+[inference]
+backend = "ollama"                      # "ollama" | "openai-compatible"
+base_url = "http://127.0.0.1:11434"
+model = "atla/selene-mini"              # Any configured Ollama / GGUF tag
+shadow_model = ""                       # Optional candidate model for shadow logging
+timeout_secs = 30
+temperature = 0.0
+num_ctx = 4096
+
+[normalizer]
+max_input_tokens = 2500
+hard_token_ceiling = 3072
+# Order determines truncation priority (first = preserved highest; customizable per user/repo)
+section_order = ["request", "signal_hits", "sensitive_and_review", "choices_and_verify", "diff"]
+# Optional user/caller prompt addendum (e.g., extra org/owner conventions)
+custom_rubric_file = ""
+
+[normalizer.section_budgets]
+request = 400
+signal_hits = 300
+sensitive_and_review = 650
+choices_and_verify = 300
+diff = 850
+
+[verifier]
+min_quote_chars = 8
+max_repair_retries = 1
+allow_cross_source_rescue = true        # Auto-fix quote_source if verbatim quote uniquely matches another allowed section
+fail_open_on_unusable = true            # Matches pizza-delivery "yes for now"; set false for fail-closed callers
+
+[signals.credential_paths]
+enabled = true
+exclude_paths = ["tests/fixtures/**", "docs/examples/**"]
+exclude_refs = []                       # Extra path patterns to ignore globally
+extra_refs = []                         # User-defined extra credential file patterns to watch
+
+[signals.secret_values]
+enabled = true
+exclude_patterns = ["sk_test_fake", "EXAMPLE", "netlify.*qr"]
+
+[training]
+provider = "aws"                        # "aws" | "gcp" | "azure" | "local"
+instance_type = "g6.xlarge"             # User-customizable cloud VM
+spot = true
+artifact_bucket = "s3://my-olive-oil-artifacts"
+base_model_hf = "AtlaAI/Selene-1-Mini-Llama-3.1-8B"
+min_real_samples_for_lora = 200
+hf_repo = "EllianCarlos/olive-oil-merge-check"
+hf_private = true                       # Private by default when trained on private ledger data
+
+# Per-repo or per-caller overrides (normalizer budgets, excludes, fail-open policy, rubric)
+[repos."EllianCarlos/pizza-delivery".signals.credential_paths]
+exclude_paths = [
+    "crates/pizza-delivery-core/src/sandbox.rs",
+    "crates/pizza-delivery/tests/sandbox*.rs",
+]
