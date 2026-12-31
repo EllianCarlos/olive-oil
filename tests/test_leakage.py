@@ -1,0 +1,220 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from olive_oil.config import OliveOilConfig, StorageConfig
+from olive_oil.leakage import (
+    FrozenLeakageError,
+    assert_no_frozen_leakage,
+    build_frozen_index,
+    compute_content_hash,
+)
+from olive_oil.schema import CheckRequest
+
+
+def _sample_request(
+    source_id: str = "case-001",
+    *,
+    repo: str = "owner/app",
+    request_text: str = "Add input validation to the login endpoint.",
+    patch: str = (
+        "diff --git a/src/auth.py b/src/auth.py\n"
+        "+++ b/src/auth.py\n"
+        "+if not email: raise ValueError('bad')\n"
+    ),
+) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "source_id": source_id,
+        "caller": "pizza-delivery",
+        "repo": repo,
+        "request": request_text,
+        "diff": {
+            "files": [
+                {
+                    "path": "src/auth.py",
+                    "status": "modified",
+                    "additions": 1,
+                    "deletions": 0,
+                }
+            ],
+            "sensitive_files": [],
+            "patch_summary": patch,
+        },
+        "review": {
+            "verdict": "approve",
+            "findings": [],
+            "notes": "",
+        },
+    }
+
+
+def _write_frozen_case(
+    target_dir: Path,
+    filename: str,
+    *,
+    case_id: str,
+    request_payload: dict[str, Any],
+    suite: str = "public",
+    expected_decision: str = "merge",
+    expected_reason: str | None = None,
+    expected_quote: dict[str, str] | None = None,
+    critical: bool = False,
+    reverted_regression: bool = False,
+) -> Path:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    record = {
+        "schema_version": 1,
+        "case_id": case_id,
+        "suite": suite,
+        "category": "clean_merge" if expected_decision == "merge" else "reviewer_advised_against",
+        "critical": critical,
+        "reverted_regression": reverted_regression,
+        "expected_decision": expected_decision,
+        "expected_reason": expected_reason,
+        "expected_quote": expected_quote,
+        "description": "test fixture",
+        "request": request_payload,
+    }
+    path = target_dir / filename
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record) + "\n")
+    return path
+
+
+def test_clean_training_candidates_pass_leakage_guard(tmp_path: Path) -> None:
+    public_dir = tmp_path / "frozen_public"
+    _write_frozen_case(
+        public_dir,
+        "public.jsonl",
+        case_id="pub-001",
+        request_payload=_sample_request("pub-001"),
+    )
+
+    candidate = CheckRequest.model_validate(
+        _sample_request(
+            "train-001",
+            request_text="Fix typo in CLI help text.",
+            patch="diff --git a/src/cli.py b/src/cli.py\n+++ b/src/cli.py\n+# fixed typo\n",
+        )
+    )
+
+    # Should not raise
+    assert_no_frozen_leakage([candidate], public_dir=public_dir)
+
+
+def test_matching_public_source_id_fails_fast(tmp_path: Path) -> None:
+    public_dir = tmp_path / "frozen_public"
+    _write_frozen_case(
+        public_dir,
+        "public.jsonl",
+        case_id="pub-hold-001",
+        request_payload=_sample_request("pub-hold-001"),
+    )
+
+    candidate = _sample_request(
+        "pub-hold-001",
+        request_text="Completely different request text",
+        patch="diff --git a/other.py b/other.py\n+++ b/other.py\n+x = 1\n",
+    )
+
+    with pytest.raises(FrozenLeakageError) as exc_info:
+        assert_no_frozen_leakage([candidate], public_dir=public_dir)
+
+    assert "pub-hold-001" in exc_info.value.leaked_source_ids
+
+
+def test_renamed_source_id_with_matching_content_hash_fails_fast(tmp_path: Path) -> None:
+    public_dir = tmp_path / "frozen_public"
+    original = _sample_request("pub-002")
+    _write_frozen_case(
+        public_dir,
+        "public.jsonl",
+        case_id="pub-002",
+        request_payload=original,
+    )
+
+    renamed = _sample_request("completely-new-training-id-999")
+    assert compute_content_hash(original) == compute_content_hash(renamed)
+
+    with pytest.raises(FrozenLeakageError) as exc_info:
+        assert_no_frozen_leakage([renamed], public_dir=public_dir)
+
+    assert compute_content_hash(original) in exc_info.value.leaked_hashes
+    assert exc_info.value.leaked_source_ids == frozenset()
+
+
+def test_private_frozen_regression_leakage_is_blocked_via_config_data_dir(
+    tmp_path: Path,
+) -> None:
+    public_dir = tmp_path / "frozen_public"
+    _write_frozen_case(
+        public_dir,
+        "public.jsonl",
+        case_id="pub-003",
+        request_payload=_sample_request("pub-003"),
+    )
+
+    data_dir = tmp_path / "olive-data"
+    private_dir = data_dir / "private" / "frozen_regression"
+    private_req = _sample_request(
+        "01M7FYQ1P23WSZ22Z8BR3VV4CX",
+        repo="owner/website",
+        request_text="Remove the pipeline spec files from this PR.",
+        patch="diff --git a/docs/spec.md b/docs/spec.md\n+++ b/docs/spec.md\n+# spec\n",
+    )
+    _write_frozen_case(
+        private_dir,
+        "reverted.jsonl",
+        case_id="priv-website-001",
+        suite="private",
+        request_payload=private_req,
+        expected_decision="hold",
+        expected_reason="off_request",
+        expected_quote={
+            "source": "request",
+            "text": "Remove the pipeline spec files from this PR.",
+        },
+        critical=True,
+        reverted_regression=True,
+    )
+
+    cfg = OliveOilConfig(storage=StorageConfig(data_dir=str(data_dir)))
+
+    # Replay-buffer style wrapped entry with a renamed source_id
+    wrapped_candidate = {
+        "source_id": "replay-999",
+        "label": "hold",
+        "request": {**private_req, "source_id": "replay-999"},
+    }
+
+    with pytest.raises(FrozenLeakageError) as exc_info:
+        assert_no_frozen_leakage([wrapped_candidate], public_dir=public_dir, config=cfg)
+
+    assert compute_content_hash(private_req) in exc_info.value.leaked_hashes
+
+
+def test_prebuilt_frozen_index_catches_precomputed_content_hash_record(tmp_path: Path) -> None:
+    public_dir = tmp_path / "frozen_public"
+    req = _sample_request("pub-hash-001")
+    _write_frozen_case(
+        public_dir,
+        "public.jsonl",
+        case_id="pub-hash-001",
+        request_payload=req,
+    )
+
+    index = build_frozen_index(public_dir=public_dir)
+    assert index.case_count == 1
+    expected_hash = compute_content_hash(req)
+
+    # Record carrying only source_id and content_hash (e.g. manifest/index check)
+    record = {"source_id": "other-id", "content_hash": expected_hash}
+    with pytest.raises(FrozenLeakageError) as exc_info:
+        assert_no_frozen_leakage([record], frozen_index=index)
+
+    assert expected_hash in exc_info.value.leaked_hashes

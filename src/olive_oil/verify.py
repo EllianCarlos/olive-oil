@@ -32,10 +32,12 @@ __all__ = [
     "FALLBACK_UNUSABLE_MERGED",
     "MAX_INFERENCE_RETRIES",
     "VerificationOutcome",
+    "VerificationTelemetry",
     "build_allowed_sections",
     "normalize_for_match",
     "verify_verdict",
     "verify_with_retry",
+    "verify_with_retry_detailed",
 ]
 
 FALLBACK_INVALID_HOLD = "invalid_hold_coerced_to_merge"
@@ -68,6 +70,17 @@ class VerificationOutcome:
     quote: Quote | None = None
     rescued_source: bool = False
     diagnostic: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationTelemetry:
+    """Execution telemetry from Stage C quote verification and retry loop."""
+
+    repair_retries_used: int = 0
+    inference_retries_used: int = 0
+    rescued_source: bool = False
+    hold_attempted_on_first_pass: bool = False
+    first_pass_quote_valid: bool = True
 
 
 def _strip_matching_outer_quotes(text: str) -> str:
@@ -206,7 +219,7 @@ def verify_verdict(
     )
 
 
-def verify_with_retry(
+def verify_with_retry_detailed(
     request: CheckRequest,
     signals: Sequence[Signal],
     client: JudgeClient,
@@ -214,13 +227,8 @@ def verify_with_retry(
     messages: Sequence[dict[str, str]],
     *,
     allowed_sections: Mapping[QuoteSource, str] | None = None,
-) -> CheckResponse:
-    """Execute Stage B judging with Stage C verification, targeted repair retry, and fallbacks.
-
-    ``allowed_sections`` can be supplied directly (e.g. by Ticket #4's token-budget
-    normalizer) so verbatim quote checks align with the exact section text sent to
-    the judge. When omitted, sections are built via ``build_allowed_sections(request)``.
-    """
+) -> tuple[CheckResponse, VerificationTelemetry]:
+    """Execute Stage B judging with Stage C verification, returning response and telemetry."""
     sections = (
         allowed_sections if allowed_sections is not None else build_allowed_sections(request)
     )
@@ -234,14 +242,27 @@ def verify_with_retry(
     total_output_tokens = 0
     sum_latency_ms = 0
     last_model = config.inference.model
+    first_pass_recorded = False
+    hold_attempted_on_first_pass = False
+    first_pass_quote_valid = True
+    rescued_source = False
     start = time.perf_counter()
 
     def _elapsed_latency() -> int:
         wall_ms = max(0, int((time.perf_counter() - start) * 1000))
         return max(sum_latency_ms, wall_ms)
 
-    def _fallback_merge(fallback_reason: str) -> CheckResponse:
-        return CheckResponse(
+    def _telemetry() -> VerificationTelemetry:
+        return VerificationTelemetry(
+            repair_retries_used=repair_retries_used,
+            inference_retries_used=inference_retries_used,
+            rescued_source=rescued_source,
+            hold_attempted_on_first_pass=hold_attempted_on_first_pass,
+            first_pass_quote_valid=first_pass_quote_valid,
+        )
+
+    def _fallback_merge(fallback_reason: str) -> tuple[CheckResponse, VerificationTelemetry]:
+        response = CheckResponse(
             schema_version=1,
             decision=Decision.MERGE,
             reason=None,
@@ -254,6 +275,7 @@ def verify_with_retry(
             cost_microusd=0,
             fallback_applied=fallback_reason,
         )
+        return response, _telemetry()
 
     while True:
         try:
@@ -263,6 +285,10 @@ def verify_with_retry(
             total_output_tokens += exc.tokens.output
             sum_latency_ms += exc.latency_ms
             last_model = exc.model
+            if not first_pass_recorded:
+                first_pass_recorded = True
+                hold_attempted_on_first_pass = True
+                first_pass_quote_valid = False
             if repair_retries_used < verifier_cfg.max_repair_retries:
                 repair_retries_used += 1
                 conversation.append({"role": "assistant", "content": exc.raw_content})
@@ -283,8 +309,18 @@ def verify_with_retry(
         last_model = result.model
 
         outcome = verify_verdict(result.verdict, sections, verifier_cfg)
+        if not first_pass_recorded:
+            first_pass_recorded = True
+            if result.verdict.decision == Decision.HOLD:
+                hold_attempted_on_first_pass = True
+                first_pass_quote_valid = outcome.valid
+            else:
+                hold_attempted_on_first_pass = False
+                first_pass_quote_valid = True
+
         if outcome.valid:
-            return CheckResponse(
+            rescued_source = outcome.rescued_source
+            response = CheckResponse(
                 schema_version=1,
                 decision=result.verdict.decision,
                 reason=outcome.reason,
@@ -297,6 +333,7 @@ def verify_with_retry(
                 cost_microusd=0,
                 fallback_applied=None,
             )
+            return response, _telemetry()
 
         if repair_retries_used < verifier_cfg.max_repair_retries:
             repair_retries_used += 1
@@ -310,3 +347,29 @@ def verify_with_retry(
             continue
 
         return _fallback_merge(FALLBACK_INVALID_HOLD)
+
+
+def verify_with_retry(
+    request: CheckRequest,
+    signals: Sequence[Signal],
+    client: JudgeClient,
+    config: OliveOilConfig,
+    messages: Sequence[dict[str, str]],
+    *,
+    allowed_sections: Mapping[QuoteSource, str] | None = None,
+) -> CheckResponse:
+    """Execute Stage B judging with Stage C verification, targeted repair retry, and fallbacks.
+
+    ``allowed_sections`` can be supplied directly (e.g. by Ticket #4's token-budget
+    normalizer) so verbatim quote checks align with the exact section text sent to
+    the judge. When omitted, sections are built via ``build_allowed_sections(request)``.
+    """
+    response, _telemetry = verify_with_retry_detailed(
+        request,
+        signals,
+        client,
+        config,
+        messages,
+        allowed_sections=allowed_sections,
+    )
+    return response

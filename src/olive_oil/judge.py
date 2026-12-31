@@ -6,7 +6,10 @@ import json
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from olive_oil.verify import VerificationTelemetry
 
 import httpx
 from pydantic import ValidationError
@@ -429,8 +432,12 @@ class CheckHandler:
         self._verdict_verifier = verdict_verifier
         self._http_client = http_client
 
-    def check(self, request: CheckRequest) -> CheckResponse:
-        """Execute a merge-check request and return a schema-valid v1 response."""
+    def check_with_telemetry(
+        self, request: CheckRequest
+    ) -> tuple[CheckResponse, VerificationTelemetry]:
+        """Execute a merge-check request and return both response and Stage C telemetry."""
+        from olive_oil.verify import VerificationTelemetry, verify_with_retry_detailed
+
         effective_config = self.config.for_repo(request.repo)
         if self._signal_detector is not None:
             signal_hits: list[SignalHit] | None = None
@@ -457,11 +464,14 @@ class CheckHandler:
         client = JudgeClient(effective_config.inference, http_client=self._http_client)
 
         if self._verdict_verifier is not None:
-            return self._verdict_verifier(request, signals, client, effective_config, messages)
+            resp = self._verdict_verifier(request, signals, client, effective_config, messages)
+            return resp, VerificationTelemetry(
+                hold_attempted_on_first_pass=resp.decision == Decision.HOLD
+                or resp.fallback_applied == "invalid_hold_coerced_to_merge",
+                first_pass_quote_valid=resp.fallback_applied != "invalid_hold_coerced_to_merge",
+            )
 
-        from olive_oil.verify import verify_with_retry
-
-        return verify_with_retry(
+        return verify_with_retry_detailed(
             request,
             signals,
             client,
@@ -469,3 +479,8 @@ class CheckHandler:
             messages,
             allowed_sections=allowed_sections,
         )
+
+    def check(self, request: CheckRequest) -> CheckResponse:
+        """Execute a merge-check request and return a schema-valid v1 response."""
+        response, _telemetry = self.check_with_telemetry(request)
+        return response
