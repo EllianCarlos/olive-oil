@@ -712,6 +712,7 @@ def run_eval_command(
         return 0
 
     eval_config = config.model_copy(deep=True)
+    eval_config.inference.shadow_model = ""
     if options.candidate:
         eval_config.inference.model = options.candidate
     candidate_label = options.candidate or eval_config.inference.model

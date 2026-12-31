@@ -1,4 +1,4 @@
-"""Command-line interface for Olive Oil (`check`, `serve`, `eval`, `doctor`)."""
+"""Command-line interface for Olive Oil (`check`, `serve`, `eval`, `doctor`, `shadow-report`)."""
 
 from __future__ import annotations
 
@@ -17,6 +17,12 @@ from olive_oil.eval_suite import EvalRunOptions, run_eval_command
 from olive_oil.judge import CheckHandler, JudgeError
 from olive_oil.schema import CheckRequest
 from olive_oil.server import serve
+from olive_oil.shadow import (
+    format_shadow_report,
+    load_shadow_records,
+    shadow_log_path,
+    summarize_shadow_records,
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -146,6 +152,42 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Emit diagnostics as machine-readable JSON.",
     )
 
+    shadow_report_parser = subparsers.add_parser(
+        "shadow-report",
+        help="Summarize shadow-mode agreement rate, disagreements, and latency deltas.",
+    )
+    shadow_report_parser.add_argument(
+        "--config",
+        dest="sub_config_path",
+        default=None,
+        help="Path to olive-oil.toml.",
+    )
+    shadow_report_parser.add_argument(
+        "--log",
+        dest="log_path",
+        default=None,
+        help="Path to shadow.jsonl (default: <storage.data_dir>/logs/shadow.jsonl).",
+    )
+    shadow_report_parser.add_argument(
+        "--model",
+        dest="shadow_model",
+        default=None,
+        help="Filter report to a specific shadow model name.",
+    )
+    shadow_report_parser.add_argument(
+        "--format",
+        dest="output_format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format (default: text).",
+    )
+    shadow_report_parser.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Maximum disagreement and error cases shown in text output (default: 20).",
+    )
+
     return parser
 
 
@@ -200,6 +242,8 @@ def main(
             return 1
 
         out_stream.write(response.model_dump_json() + "\n")
+        out_stream.flush()
+        handler.wait_for_shadow(timeout=config.inference.timeout_secs + 5.0)
         return 0
 
     if args.command == "serve":
@@ -219,6 +263,21 @@ def main(
             require_public_coverage=args.require_public_coverage,
         )
         return run_eval_command(config, options, stdout=out_stream, stderr=err_stream)
+
+    if args.command == "shadow-report":
+        resolved_log = Path(args.log_path) if args.log_path else shadow_log_path(config)
+        try:
+            records = load_shadow_records(resolved_log, shadow_model=args.shadow_model)
+        except ValueError as exc:
+            err_stream.write(f"error reading shadow log: {exc}\n")
+            return 2
+
+        shadow_summary = summarize_shadow_records(records, log_path=resolved_log)
+        if args.output_format == "json":
+            out_stream.write(shadow_summary.model_dump_json(indent=2) + "\n")
+        else:
+            out_stream.write(format_shadow_report(shadow_summary, limit=args.limit))
+        return 0
 
     err_stream.write(f"unknown command: {args.command}\n")
     return 2
