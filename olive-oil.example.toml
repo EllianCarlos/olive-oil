@@ -59,6 +59,16 @@ min_real_samples_for_lora = 200
 hf_repo = "EllianCarlos/olive-oil-merge-check"
 hf_private = true                       # Private by default when trained on private ledger data
 
+[benchmark]
+# Candidate pre-trained local Ollama models evaluated by `olive-oil benchmark`
+candidates = [
+    "atla/selene-mini",
+    "Flow-Judge-v0.1",
+    "ibm/granite3.3-guardian:8b",
+    "qwen3.5:4b",
+    "qwen2.5-coder:3b-instruct-q8_0",
+]
+
 # Per-repo or per-caller overrides (normalizer budgets, excludes, fail-open policy, rubric)
 [repos."EllianCarlos/pizza-delivery".signals.credential_paths]
 exclude_paths = [

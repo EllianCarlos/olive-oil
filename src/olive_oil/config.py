@@ -11,6 +11,14 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+DAY1_CANDIDATE_MODELS: tuple[str, ...] = (
+    "atla/selene-mini",
+    "Flow-Judge-v0.1",
+    "ibm/granite3.3-guardian:8b",
+    "qwen3.5:4b",
+    "qwen2.5-coder:3b-instruct-q8_0",
+)
+
 
 class StorageConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -118,6 +126,12 @@ class TrainingConfig(BaseModel):
     hf_private: bool = True
 
 
+class BenchmarkConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    candidates: list[str] = Field(default_factory=lambda: list(DAY1_CANDIDATE_MODELS))
+
+
 class OliveOilConfig(BaseModel):
     """Top-level configuration model loaded from TOML + env overrides."""
 
@@ -130,6 +144,7 @@ class OliveOilConfig(BaseModel):
     verifier: VerifierConfig = Field(default_factory=VerifierConfig)
     signals: SignalsConfig = Field(default_factory=SignalsConfig)
     training: TrainingConfig = Field(default_factory=TrainingConfig)
+    benchmark: BenchmarkConfig = Field(default_factory=BenchmarkConfig)
     repos: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
     def for_repo(self, repo: str | None) -> OliveOilConfig:

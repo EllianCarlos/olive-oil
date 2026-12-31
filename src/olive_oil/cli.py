@@ -1,7 +1,7 @@
 """Command-line interface for Olive Oil.
 
-Subcommands: `check`, `serve`, `eval`, `ingest`, `replay`, `doctor`, `shadow-report`, `smoke-train`,
-`publish`.
+Subcommands: `check`, `serve`, `eval`, `benchmark`, `ingest`, `replay`, `doctor`, `shadow-report`,
+`smoke-train`, `publish`.
 """
 
 from __future__ import annotations
@@ -21,6 +21,11 @@ from olive_oil.adapters import (
     JsonlFeedbackAdapter,
     PizzaDeliveryAdapter,
     load_replay_requests_from_jsonl,
+)
+from olive_oil.benchmark import (
+    BenchmarkOptions,
+    parse_candidate_args,
+    run_benchmark_command,
 )
 from olive_oil.config import load_config
 from olive_oil.doctor import format_doctor_report, run_doctor
@@ -168,6 +173,87 @@ def _build_parser() -> argparse.ArgumentParser:
         "--require-public-coverage",
         action="store_true",
         help="Require all 5 canonical hold reasons, prompt-injection holds, and hard negatives.",
+    )
+
+    benchmark_parser = subparsers.add_parser(
+        "benchmark",
+        help=(
+            "Benchmark configured candidate Ollama models via `olive-oil eval` "
+            "and select the Day-1 default winner."
+        ),
+    )
+    benchmark_parser.add_argument(
+        "--config",
+        dest="sub_config_path",
+        default=None,
+        help="Path to olive-oil.toml.",
+    )
+    benchmark_parser.add_argument(
+        "--candidates",
+        default=None,
+        help=(
+            "Comma-separated list of candidate model tags "
+            "(defaults to [benchmark].candidates / the 5 Day-1 candidates)."
+        ),
+    )
+    benchmark_parser.add_argument(
+        "--candidate",
+        dest="repeated_candidates",
+        action="append",
+        default=None,
+        help="Candidate model tag to include (may be passed multiple times).",
+    )
+    benchmark_parser.add_argument(
+        "--suite",
+        default="frozen",
+        help="Suite to evaluate: 'frozen' (public + private), 'public', 'private', or dir path.",
+    )
+    benchmark_parser.add_argument(
+        "--public-dir",
+        type=Path,
+        default=None,
+        help="Override public frozen validation suite directory.",
+    )
+    benchmark_parser.add_argument(
+        "--private-dir",
+        type=Path,
+        default=None,
+        help="Override private frozen regression directory.",
+    )
+    benchmark_parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Directory for benchmark-report.json, benchmark-report.md, and per-candidate reports "
+            "(default: <data_dir>/logs/benchmark)."
+        ),
+    )
+    benchmark_parser.add_argument(
+        "--output-json",
+        type=Path,
+        default=None,
+        help="Explicit output path for benchmark-report.json.",
+    )
+    benchmark_parser.add_argument(
+        "--output-md",
+        type=Path,
+        default=None,
+        help="Explicit output path for Markdown comparison report.",
+    )
+    benchmark_parser.add_argument(
+        "--update-config",
+        type=Path,
+        default=None,
+        help=(
+            "Path to olive-oil.toml (or olive-oil.example.toml) to update [inference].model "
+            "when a candidate passes the Day-1 exit bar."
+        ),
+    )
+    benchmark_parser.add_argument(
+        "--skip-availability-check",
+        action="store_true",
+        help="Skip Ollama /api/tags availability pre-check and evaluate every candidate directly.",
     )
 
     doctor_parser = subparsers.add_parser(
@@ -617,6 +703,20 @@ def main(
             require_public_coverage=args.require_public_coverage,
         )
         return run_eval_command(config, options, stdout=out_stream, stderr=err_stream)
+
+    if args.command == "benchmark":
+        bench_options = BenchmarkOptions(
+            candidates=parse_candidate_args(args.candidates, args.repeated_candidates),
+            suite=args.suite,
+            public_dir=args.public_dir,
+            private_dir=args.private_dir,
+            output_dir=args.output_dir,
+            output_json=args.output_json,
+            output_md=args.output_md,
+            update_config=args.update_config,
+            skip_availability_check=args.skip_availability_check,
+        )
+        return run_benchmark_command(config, bench_options, stdout=out_stream, stderr=err_stream)
 
     if args.command == "shadow-report":
         resolved_log = Path(args.log_path) if args.log_path else shadow_log_path(config)
