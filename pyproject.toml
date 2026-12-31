@@ -22,6 +22,14 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.6",
 ]
+training = [
+    "accelerate>=0.33",
+    "datasets>=2.20",
+    "peft>=0.12",
+    "torch>=2.2",
+    "transformers>=4.44",
+    "trl>=0.10",
+]
 
 [project.scripts]
 olive-oil = "olive_oil.cli:entrypoint"
