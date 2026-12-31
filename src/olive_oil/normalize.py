@@ -259,8 +259,11 @@ def _render_signal_hits_group(
     signals: Sequence[Signal],
     signal_hits: Sequence[SignalHit] | None,
     budget: int,
+    *,
+    auxiliary_risk_note: str = "",
 ) -> tuple[str, bool]:
-    if not signals:
+    cleaned_aux = sanitize_untrusted_text(auxiliary_risk_note.strip())
+    if not signals and not cleaned_aux:
         return "", False
     if budget <= 0:
         return "", True
@@ -274,6 +277,8 @@ def _render_signal_hits_group(
     lines: list[str] = [
         "Advisory candidate risks to verify against inputs (not automatic holds):",
     ]
+    if cleaned_aux:
+        lines.append(f"- [auxiliary_risk] (setfit): {cleaned_aux}")
     seen_context_lines: set[str] = set()
     for sig in signals:
         safe_match = sanitize_untrusted_text(sig.match)
@@ -864,6 +869,7 @@ def normalize_request(
     signal_hits: Sequence[SignalHit] | None = None,
     fewshot_exemplars: Sequence[FewShotExemplar | RetrievedExemplar] = (),
     extra_instructions: str = "",
+    auxiliary_risk_note: str = "",
 ) -> NormalizedPrompt:
     """Normalize and bound a merge-check request into judge messages and allowed sections."""
     effective_config = config.for_repo(request.repo)
@@ -912,7 +918,12 @@ def normalize_request(
             )
             allowed[QuoteSource.REQUEST] = req_text
         elif section_name == "signal_hits":
-            rendered, was_truncated = _render_signal_hits_group(signals, signal_hits, available)
+            rendered, was_truncated = _render_signal_hits_group(
+                signals,
+                signal_hits,
+                available,
+                auxiliary_risk_note=auxiliary_risk_note,
+            )
         elif section_name == "sensitive_and_review":
             rendered, rev_text, sens_line, was_truncated = _render_sensitive_and_review_group(
                 request, raw_sections[QuoteSource.REVIEW], available

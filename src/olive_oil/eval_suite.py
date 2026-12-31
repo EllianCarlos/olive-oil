@@ -672,6 +672,7 @@ class EvalRunOptions:
     output_md: Path | None = None
     validate_only: bool = False
     require_public_coverage: bool = False
+    setfit_model: str | None = None
     extra_notes: list[str] = field(default_factory=list)
 
 
@@ -722,17 +723,33 @@ def run_eval_command(
     candidate_label = eval_config.inference.model
     if options.candidate:
         from olive_oil.dspy_opt import load_prompt_bundle, resolve_prompt_bundle_path
+        from olive_oil.setfit_scorer import load_setfit_artifact, resolve_setfit_artifact_path
 
         bundle_path = resolve_prompt_bundle_path(options.candidate)
+        setfit_path = (
+            resolve_setfit_artifact_path(options.candidate) if bundle_path is None else None
+        )
         if bundle_path is not None:
             bundle = load_prompt_bundle(bundle_path)
             eval_config.fewshot.prompt_bundle_path = str(bundle_path)
             if bundle.base_model.strip():
                 eval_config.inference.model = bundle.base_model.strip()
+            if bundle.setfit_artifact_path and bundle.setfit_artifact_path.strip():
+                eval_config.setfit.enabled = True
+                eval_config.setfit.model_path = bundle.setfit_artifact_path.strip()
             candidate_label = bundle.run_id
+        elif setfit_path is not None:
+            sf_artifact = load_setfit_artifact(setfit_path)
+            eval_config.setfit.enabled = True
+            eval_config.setfit.model_path = str(setfit_path)
+            candidate_label = sf_artifact.run_id
         else:
             eval_config.inference.model = options.candidate
             candidate_label = options.candidate
+
+    if options.setfit_model:
+        eval_config.setfit.enabled = True
+        eval_config.setfit.model_path = options.setfit_model
 
     handler = CheckHandler(eval_config, http_client=http_client, embedder=embedder)
     report = evaluate_suite(

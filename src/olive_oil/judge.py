@@ -29,6 +29,7 @@ from olive_oil.signals import SignalHit, detect_signal_hits
 if TYPE_CHECKING:
     from olive_oil.fewshot import Embedder, FewShotExemplar, FewShotMistakeBank
     from olive_oil.router import EarlyExitRouter
+    from olive_oil.setfit_scorer import SetFitRiskScore, SetFitScorer
     from olive_oil.shadow import ShadowMode, ShadowRunner
     from olive_oil.verify import VerificationTelemetry
 
@@ -439,6 +440,7 @@ class CheckHandler:
         fewshot_bank: FewShotMistakeBank | None = None,
         extra_instructions: str = "",
         extra_exemplars: Sequence[FewShotExemplar] = (),
+        setfit_scorer: SetFitScorer | None = None,
     ) -> None:
         self.config = config
         self._signal_detector = signal_detector
@@ -454,6 +456,42 @@ class CheckHandler:
         self._fewshot_bank = fewshot_bank
         self._extra_instructions = extra_instructions
         self._extra_exemplars = tuple(extra_exemplars)
+        self._setfit_scorer = setfit_scorer
+        self._setfit_cache: dict[str, SetFitScorer] = {}
+
+    def _resolve_setfit_scorer(
+        self,
+        effective_config: OliveOilConfig,
+        bundle_setfit_path: str = "",
+    ) -> SetFitScorer | None:
+        if not effective_config.setfit.enabled:
+            return None
+        if self._setfit_scorer is not None:
+            return self._setfit_scorer
+        raw_path = effective_config.setfit.model_path.strip() or bundle_setfit_path.strip()
+        if not raw_path:
+            return None
+        cached = self._setfit_cache.get(raw_path)
+        if cached is not None:
+            return cached
+        from olive_oil.setfit_scorer import load_setfit_scorer
+
+        try:
+            scorer = load_setfit_scorer(
+                raw_path,
+                embedder=self._embedder,
+                http_client=self._http_client,
+                config=effective_config,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to load SetFit auxiliary scorer from %s; continuing without calibration",
+                raw_path,
+                exc_info=True,
+            )
+            return None
+        self._setfit_cache[raw_path] = scorer
+        return scorer
 
     def _resolve_early_exit_router(
         self, effective_config: OliveOilConfig
@@ -509,18 +547,34 @@ class CheckHandler:
             signals = _deduplicate_signal_hits(signal_hits)
 
         def _build_prompt_and_sections() -> tuple[
-            list[dict[str, str]], dict[QuoteSource, str] | None
+            list[dict[str, str]], dict[QuoteSource, str] | None, SetFitRiskScore | None
         ]:
+            local_setfit_score: SetFitRiskScore | None = None
             if self._prompt_builder is not None:
-                return self._prompt_builder(request, signals, effective_config), None
+                active_sf = self._resolve_setfit_scorer(effective_config)
+                if active_sf is not None:
+                    try:
+                        local_setfit_score = active_sf.score(request, signals, effective_config)
+                    except Exception:
+                        logger.warning(
+                            "SetFit auxiliary scoring failed; continuing without calibration",
+                            exc_info=True,
+                        )
+                return (
+                    self._prompt_builder(request, signals, effective_config),
+                    None,
+                    local_setfit_score,
+                )
             from pathlib import Path
 
             from olive_oil.fewshot import FewShotExemplar, load_mistake_bank, retrieve_exemplars
             from olive_oil.normalize import normalize_request
+            from olive_oil.setfit_scorer import format_auxiliary_risk_note
 
             bundle_instructions = self._extra_instructions
             bundle_exemplars: list[FewShotExemplar] = list(self._extra_exemplars)
             active_bank = self._fewshot_bank
+            bundle_setfit_path = ""
 
             bundle_path_str = effective_config.fewshot.prompt_bundle_path.strip()
             if bundle_path_str:
@@ -544,12 +598,27 @@ class CheckHandler:
                                 b_path = bundle_data.get("bank_path")
                                 if isinstance(b_path, str) and b_path.strip():
                                     active_bank = load_mistake_bank(Path(b_path).expanduser())
+                            sf_path = bundle_data.get("setfit_artifact_path")
+                            if isinstance(sf_path, str) and sf_path.strip():
+                                bundle_setfit_path = sf_path.strip()
                     except Exception:
                         logger.warning(
                             "Failed to load prompt bundle from %s; ignoring bundle",
                             bundle_file,
                             exc_info=True,
                         )
+
+            active_setfit = self._resolve_setfit_scorer(effective_config, bundle_setfit_path)
+            auxiliary_risk_note = ""
+            if active_setfit is not None:
+                try:
+                    local_setfit_score = active_setfit.score(request, signals, effective_config)
+                    auxiliary_risk_note = format_auxiliary_risk_note(local_setfit_score)
+                except Exception:
+                    logger.warning(
+                        "SetFit auxiliary scoring failed; continuing without calibration",
+                        exc_info=True,
+                    )
 
             retrieved = retrieve_exemplars(
                 request,
@@ -568,8 +637,9 @@ class CheckHandler:
                 signal_hits=signal_hits,
                 fewshot_exemplars=retrieved,
                 extra_instructions=bundle_instructions,
+                auxiliary_risk_note=auxiliary_risk_note,
             )
-            return normalized.messages, normalized.allowed_sections
+            return normalized.messages, normalized.allowed_sections, local_setfit_score
 
         def _dispatch_shadow(
             active_response: CheckResponse,
@@ -618,11 +688,11 @@ class CheckHandler:
                         first_pass_quote_valid=True,
                     )
                     if effective_config.inference.shadow_model.strip():
-                        shadow_messages, shadow_sections = _build_prompt_and_sections()
+                        shadow_messages, shadow_sections, _ = _build_prompt_and_sections()
                         _dispatch_shadow(early_response, shadow_messages, shadow_sections)
                     return early_response, early_telemetry
 
-        messages, allowed_sections = _build_prompt_and_sections()
+        messages, allowed_sections, setfit_score = _build_prompt_and_sections()
         client = JudgeClient(effective_config.inference, http_client=self._http_client)
 
         if self._verdict_verifier is not None:
@@ -643,6 +713,11 @@ class CheckHandler:
                 messages,
                 allowed_sections=allowed_sections,
             )
+
+        if setfit_score is not None:
+            from olive_oil.setfit_scorer import calibrate_response_with_setfit
+
+            response = calibrate_response_with_setfit(response, setfit_score, effective_config)
 
         _dispatch_shadow(response, messages, allowed_sections)
         return response, telemetry
