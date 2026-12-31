@@ -1,9 +1,13 @@
-"""Command-line interface for Olive Oil."""
+"""Command-line interface for Olive Oil.
+
+Subcommands: `check`, `serve`, `eval`, `ingest`, `replay`, `doctor`, `shadow-report`, `smoke-train`.
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -11,12 +15,27 @@ from typing import Literal, TextIO, cast
 
 from pydantic import ValidationError
 
+from olive_oil.adapters import (
+    FeedbackRecord,
+    JsonlFeedbackAdapter,
+    PizzaDeliveryAdapter,
+    load_replay_requests_from_jsonl,
+)
 from olive_oil.config import load_config
 from olive_oil.doctor import format_doctor_report, run_doctor
 from olive_oil.eval_suite import EvalRunOptions, run_eval_command
 from olive_oil.judge import CheckHandler, JudgeError
 from olive_oil.leakage import FrozenLeakageError
 from olive_oil.lora_trainer import MissingTrainingDependencyError
+from olive_oil.replay import (
+    ReplayBufferEntry,
+    format_ingest_summary,
+    format_replay_summary,
+    ingest_records,
+    load_replay_buffer,
+    replay_buffer_path,
+    run_replay,
+)
 from olive_oil.schema import CheckRequest
 from olive_oil.server import serve
 from olive_oil.shadow import (
@@ -305,6 +324,133 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Emit smoke-train summary as machine-readable JSON.",
     )
 
+    ingest_parser = subparsers.add_parser(
+        "ingest",
+        help="Ingest audited caller outcomes into the redacted selective-label Replay Buffer.",
+    )
+    ingest_parser.add_argument(
+        "--config",
+        dest="sub_config_path",
+        default=None,
+        help="Path to olive-oil.toml.",
+    )
+    ingest_parser.add_argument(
+        "--adapter",
+        choices=("pizza-delivery", "jsonl"),
+        required=True,
+        help="Feedback source adapter ('pizza-delivery' or 'jsonl').",
+    )
+    ingest_parser.add_argument(
+        "--source",
+        default=None,
+        help=(
+            "Source path (SQLite ledger/data_dir for 'pizza-delivery', "
+            "or JSONL file path for 'jsonl')."
+        ),
+    )
+    ingest_parser.add_argument(
+        "--artifacts-dir",
+        type=Path,
+        default=None,
+        help="Optional artifacts directory for 'pizza-delivery' (default: ledger parent dir).",
+    )
+    ingest_parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help=(
+            "Override Replay Buffer output path "
+            "(default: <storage.data_dir>/private/replay_buffer.jsonl)."
+        ),
+    )
+    ingest_parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Deterministic seed for ~50/50 balanced sampling of good merges (default: 42).",
+    )
+    ingest_parser.add_argument(
+        "--format",
+        dest="output_format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format (default: text).",
+    )
+
+    replay_parser = subparsers.add_parser(
+        "replay",
+        help=(
+            "Replay historical requests through CheckHandler (with shadow replay when configured) "
+            "without mutating caller state."
+        ),
+    )
+    replay_parser.add_argument(
+        "--config",
+        dest="sub_config_path",
+        default=None,
+        help="Path to olive-oil.toml.",
+    )
+    replay_parser.add_argument(
+        "--adapter",
+        choices=("replay-buffer", "jsonl", "pizza-delivery"),
+        default="replay-buffer",
+        help="Historical source adapter (default: replay-buffer).",
+    )
+    replay_parser.add_argument(
+        "--source",
+        default=None,
+        help=(
+            "Source path (replay_buffer.jsonl, generic JSONL file, or pizza-delivery SQLite/dir)."
+        ),
+    )
+    replay_parser.add_argument(
+        "--artifacts-dir",
+        type=Path,
+        default=None,
+        help="Optional artifacts directory for '--adapter pizza-delivery'.",
+    )
+    replay_parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Maximum number of historical requests to replay.",
+    )
+    replay_parser.add_argument(
+        "--repo",
+        default=None,
+        help="Filter historical requests to a specific repo.",
+    )
+    replay_parser.add_argument(
+        "--source-id",
+        dest="source_id",
+        default=None,
+        help="Filter historical requests to a single source_id.",
+    )
+    replay_parser.add_argument(
+        "--model",
+        default=None,
+        help="Override inference.model for this replay run.",
+    )
+    replay_parser.add_argument(
+        "--shadow-model",
+        dest="shadow_model",
+        default=None,
+        help="Override inference.shadow_model to log shadow replay disagreements.",
+    )
+    replay_parser.add_argument(
+        "--format",
+        dest="output_format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format (default: text).",
+    )
+    replay_parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Optional path to write the machine-readable JSON replay summary.",
+    )
+
     return parser
 
 
@@ -448,6 +594,105 @@ def main(
             return 1
         return 0
 
+    if args.command == "ingest":
+        try:
+            if args.adapter == "pizza-delivery":
+                pd_adapter = PizzaDeliveryAdapter(
+                    args.source,
+                    artifacts_dir=args.artifacts_dir,
+                )
+                source_label = str(pd_adapter.db_path)
+                feedback_records = pd_adapter.load_records()
+            else:
+                if not args.source:
+                    err_stream.write("error: --source is required when using --adapter jsonl\n")
+                    return 2
+                jsonl_adapter = JsonlFeedbackAdapter(args.source)
+                source_label = str(jsonl_adapter.path)
+                feedback_records = jsonl_adapter.load_records()
+        except (FileNotFoundError, ValueError, sqlite3.Error) as exc:
+            err_stream.write(f"error loading feedback source: {exc}\n")
+            return 2
+
+        summary = ingest_records(
+            feedback_records,
+            config,
+            adapter_name=args.adapter,
+            source_label=source_label,
+            buffer_path=args.output,
+            seed=args.seed,
+        )
+        if args.output_format == "json":
+            out_stream.write(summary.model_dump_json(indent=2) + "\n")
+        else:
+            out_stream.write(format_ingest_summary(summary))
+        return 0
+
+    if args.command == "replay":
+        replay_items: list[FeedbackRecord | ReplayBufferEntry]
+        try:
+            if args.adapter == "replay-buffer":
+                resolved_src = (
+                    Path(args.source).expanduser()
+                    if args.source
+                    else replay_buffer_path(config)
+                )
+                if not resolved_src.is_file():
+                    err_stream.write(f"error: replay buffer file not found: {resolved_src}\n")
+                    return 2
+                source_label = str(resolved_src)
+                replay_items = list(load_replay_buffer(resolved_src))
+            elif args.adapter == "jsonl":
+                if not args.source:
+                    err_stream.write("error: --source is required when using --adapter jsonl\n")
+                    return 2
+                source_label = str(Path(args.source).expanduser())
+                replay_items = list(load_replay_requests_from_jsonl(args.source))
+            else:
+                pd_adapter = PizzaDeliveryAdapter(
+                    args.source,
+                    artifacts_dir=args.artifacts_dir,
+                )
+                source_label = str(pd_adapter.db_path)
+                replay_items = list(pd_adapter.load_records())
+        except (FileNotFoundError, ValueError, sqlite3.Error) as exc:
+            err_stream.write(f"error loading replay source: {exc}\n")
+            return 2
+
+        if args.repo:
+            replay_items = [item for item in replay_items if item.request.repo == args.repo]
+        if args.source_id:
+            replay_items = [
+                item for item in replay_items if item.request.source_id == args.source_id
+            ]
+        if args.limit is not None:
+            replay_items = replay_items[: max(0, args.limit)]
+
+        replay_config = config.model_copy(deep=True)
+        if args.model:
+            replay_config.inference.model = args.model
+        if args.shadow_model is not None:
+            replay_config.inference.shadow_model = args.shadow_model
+
+        replay_summary = run_replay(
+            replay_items,
+            replay_config,
+            adapter_name=args.adapter,
+            source_label=source_label,
+        )
+
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(
+                replay_summary.model_dump_json(indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+        if args.output_format == "json":
+            out_stream.write(replay_summary.model_dump_json(indent=2) + "\n")
+        else:
+            out_stream.write(format_replay_summary(replay_summary))
+        return 0 if replay_summary.error_count == 0 else 1
     err_stream.write(f"unknown command: {args.command}\n")
     return 2
 
