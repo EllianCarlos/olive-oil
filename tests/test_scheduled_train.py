@@ -517,23 +517,9 @@ def test_scheduled_train_dispatches_mid_volume_and_full_replay_lora_tier_hooks(
     assert mid_report.status == "staged_for_shadow"
     assert mid_report.auto_promoted is False
 
-    # 2. Full-replay LoRA tier (N >= 80) invokes lora_hook when registered, or defers cleanly
+    # 2. Full-replay LoRA tier (N >= 80) invokes custom lora_hook when supplied
     lora_dir = tmp_path / "lora-data"
     lora_cfg = _seed_n_entries(lora_dir, 85)
-
-    deferred_report = run_scheduled_train(
-        lora_cfg,
-        ScheduledTrainOptions(
-            adapter="none",
-            replay_buffer_path=replay_buffer_path(lora_cfg),
-            public_frozen_dir=public_frozen,
-        ),
-    )
-    assert deferred_report.tier == "full_replay_lora"
-    assert deferred_report.real_audited_count == 85
-    assert deferred_report.status == "deferred_hook"
-    assert deferred_report.staged_for_shadow is False
-    assert deferred_report.auto_promoted is False
 
     lora_hook_called = False
 
@@ -570,3 +556,270 @@ def test_scheduled_train_dispatches_mid_volume_and_full_replay_lora_tier_hooks(
     assert lora_report.status == "staged_for_shadow"
     assert lora_report.candidate == "olive-oil/lora-cand:latest"
     assert lora_report.auto_promoted is False
+
+
+def _seed_replay_buffer_n(
+    data_dir: Path,
+    public_frozen: Path,
+    n: int,
+    *,
+    config: OliveOilConfig,
+) -> None:
+    recs = [
+        FeedbackRecord(
+            request=_make_req(
+                f"real-lora-{i:04d}",
+                request_text=f"Feature update #{i} in service worker.",
+                patch=f"diff --git a/src/w_{i}.py b/src/w_{i}.py\n+VAL = {i}\n",
+            ),
+            outcome=OutcomeKind.MERGED_GOOD if i % 2 == 0 else OutcomeKind.HELD_FIXED,
+            expected_reason=HoldReason.OFF_REQUEST if i % 2 == 1 else None,
+            expected_quote=(
+                Quote(source=QuoteSource.DIFF, text=f"+VAL = {i}") if i % 2 == 1 else None
+            ),
+        )
+        for i in range(n)
+    ]
+    ingest_records(recs, config, adapter_name="jsonl", public_frozen_dir=public_frozen)
+
+
+def test_scheduled_train_lora_default_hook_passes_eval_stages_shadow_and_publishes_private_hf(
+    tmp_path: Path,
+) -> None:
+    from olive_oil.training_manifest import load_training_manifest
+
+    data_dir = tmp_path / "data"
+    artifact_mirror = tmp_path / "artifact-mirror"
+    public_frozen = tmp_path / "frozen_public"
+    _write_frozen_suite(public_frozen)
+
+    # Seed N = 200 real audited outcomes (exact default min_real_samples_for_lora threshold)
+    seed_cfg = OliveOilConfig(storage=StorageConfig(data_dir=str(data_dir)))
+    _seed_replay_buffer_n(data_dir, public_frozen, 200, config=seed_cfg)
+
+    seen_models: list[str] = []
+
+    def tracking_responder(body: dict[str, Any]) -> dict[str, Any]:
+        seen_models.append(str(body["model"]))
+        return _passing_responder(body)
+
+    with _fake_ollama_server(tracking_responder) as base_url:
+        cfg_path = tmp_path / "olive-oil.toml"
+        original_toml = (
+            f'[storage]\ndata_dir = "{data_dir}"\n\n'
+            f'[inference]\nbackend = "ollama"\nbase_url = "{base_url}"\n'
+            f'model = "prod/active-judge"\nshadow_model = ""\n\n'
+            f'[training]\nprovider = "local"\ninstance_type = "local-gpu"\nspot = false\n'
+            f'artifact_bucket = "{artifact_mirror}"\n'
+            f'base_model_hf = "AtlaAI/Selene-1-Mini-Llama-3.1-8B"\n'
+            f'min_real_samples_for_lora = 200\n'
+            f'hf_repo = "EllianCarlos/olive-oil-private-test"\n'
+            f"hf_private = true\n"
+            f"rare_class_anchors_per_reason = 1\n"
+        )
+        cfg_path.write_text(original_toml, encoding="utf-8")
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        rc = cli_main(
+            [
+                "--config",
+                str(cfg_path),
+                "scheduled-train",
+                "--adapter",
+                "none",
+                "--lora-dry-run",
+                "--publish-hf",
+                "--publish-dry-run",
+                "--public-frozen-dir",
+                str(public_frozen),
+                "--format",
+                "json",
+            ],
+            stdout=stdout,
+            stderr=stderr,
+        )
+
+        assert rc == 0, stderr.getvalue()
+        report = json.loads(stdout.getvalue())
+        assert report["tier"] == "full_replay_lora"
+        assert report["real_audited_count"] == 200
+        assert report["status"] == "staged_for_shadow"
+        assert report["eval_passed"] is True
+        assert report["staged_for_shadow"] is True
+        assert report["auto_promoted"] is False
+        assert report["manifest_path"] is not None
+        assert Path(report["manifest_path"]).is_file()
+        assert Path(report["modelfile"]).is_file()
+        assert Path(report["cloud_audit_log"]).is_file()
+
+        # Verify VM was unconditionally terminated in the audit log
+        audit = json.loads(Path(report["cloud_audit_log"]).read_text(encoding="utf-8"))
+        assert audit["vm_terminated"] is True
+
+        # Verify manifest records clean base weights + full replay + privacy + frozen check
+        manifest = load_training_manifest(Path(report["manifest_path"]))
+        assert manifest.run_kind == "full_replay_lora"
+        assert manifest.initialized_from_base_weights is True
+        assert manifest.incremental_adapter_used is False
+        assert manifest.contains_private_data is True
+        assert manifest.frozen_suite_checked is True
+        assert manifest.ollama_model_tag == report["candidate"]
+
+        # Verify olive-oil eval queried the imported LoRA candidate tag, NOT prod/active-judge
+        assert len(seen_models) == 2
+        assert all(m == report["candidate"] for m in seen_models)
+
+        # Verify shadow staging manifest & optional private HF publish dry-run
+        staging_file = shadow_staging_path(seed_cfg)
+        assert staging_file.is_file()
+        staged = ShadowStagingManifest.model_validate_json(
+            staging_file.read_text(encoding="utf-8")
+        )
+        assert staged.tier == "full_replay_lora"
+        assert staged.auto_promoted is False
+        assert staged.candidate == report["candidate"]
+        assert staged.manifest_path == report["manifest_path"]
+        assert staged.hf_published_repo == "EllianCarlos/olive-oil-private-test"
+
+        pub = report["publish_summary"]
+        assert pub is not None
+        assert pub["hf_repo"] == "EllianCarlos/olive-oil-private-test"
+        assert pub["private"] is True
+        assert Path(pub["model_card_path"]).is_file()
+
+        # Active olive-oil.toml MUST NEVER be auto-promoted or modified
+        assert cfg_path.read_text(encoding="utf-8") == original_toml
+
+
+def test_scheduled_train_lora_rejects_failing_candidate_and_skips_staging_and_hf_publish(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    public_frozen = tmp_path / "frozen_public"
+    _write_frozen_suite(public_frozen)
+
+    seed_cfg = OliveOilConfig(
+        storage=StorageConfig(data_dir=str(data_dir)),
+        training=TrainingConfig(
+            provider="local",
+            instance_type="local-gpu",
+            min_real_samples_for_lora=10,
+            hf_repo="EllianCarlos/olive-oil-private-test",
+            hf_private=True,
+            rare_class_anchors_per_reason=1,
+        ),
+    )
+    _seed_replay_buffer_n(data_dir, public_frozen, 12, config=seed_cfg)
+
+    staging_file = shadow_staging_path(seed_cfg)
+    staging_file.parent.mkdir(parents=True, exist_ok=True)
+    prior_staging = '{"sentinel": "existing-shadow"}\n'
+    staging_file.write_text(prior_staging, encoding="utf-8")
+
+    with _fake_ollama_server(_always_merge_responder) as base_url:
+        cfg_path = tmp_path / "olive-oil.toml"
+        original_toml = (
+            f'[storage]\ndata_dir = "{data_dir}"\n\n'
+            f'[inference]\nbackend = "ollama"\nbase_url = "{base_url}"\n'
+            f'model = "prod/active-judge"\n\n'
+            f'[training]\nprovider = "local"\ninstance_type = "local-gpu"\n'
+            f"min_real_samples_for_lora = 10\n"
+            f'hf_repo = "EllianCarlos/olive-oil-private-test"\n'
+            f"hf_private = true\n"
+            f"rare_class_anchors_per_reason = 1\n"
+        )
+        cfg_path.write_text(original_toml, encoding="utf-8")
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        rc = cli_main(
+            [
+                "--config",
+                str(cfg_path),
+                "scheduled-train",
+                "--adapter",
+                "none",
+                "--lora-dry-run",
+                "--publish-hf",
+                "--publish-dry-run",
+                "--public-frozen-dir",
+                str(public_frozen),
+                "--format",
+                "json",
+            ],
+            stdout=stdout,
+            stderr=stderr,
+        )
+
+        assert rc == 1
+        report = json.loads(stdout.getvalue())
+        assert report["tier"] == "full_replay_lora"
+        assert report["status"] == "rejected"
+        assert report["eval_passed"] is False
+        assert report["staged_for_shadow"] is False
+        assert report["auto_promoted"] is False
+        assert report["publish_summary"] is None
+        assert "critical_hold_recall" in report["failed_gates"]
+
+        # Existing shadow staging & active config remain completely untouched
+        assert staging_file.read_text(encoding="utf-8") == prior_staging
+        assert cfg_path.read_text(encoding="utf-8") == original_toml
+
+
+def test_scheduled_train_full_replay_lora_refuses_public_hf_publish_for_private_replay_buffer(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    from olive_oil.publish import PrivacyBoundaryError
+
+    data_dir = tmp_path / "data"
+    public_frozen = tmp_path / "frozen_public"
+    _write_frozen_suite(public_frozen)
+
+    cfg = OliveOilConfig(
+        storage=StorageConfig(data_dir=str(data_dir)),
+        training=TrainingConfig(
+            provider="local",
+            instance_type="local-gpu",
+            min_real_samples_for_lora=10,
+            hf_repo="EllianCarlos/olive-oil-public-forbidden",
+            hf_private=False,
+            rare_class_anchors_per_reason=1,
+        ),
+    )
+    _seed_replay_buffer_n(data_dir, public_frozen, 12, config=cfg)
+
+    def mock_transport_handler(http_req: httpx.Request) -> httpx.Response:
+        body = json.loads(http_req.content.decode("utf-8"))
+        verdict = _passing_responder(body)
+        return httpx.Response(
+            200,
+            json={
+                "model": body["model"],
+                "message": {"role": "assistant", "content": json.dumps(verdict)},
+                "prompt_eval_count": 200,
+                "eval_count": 20,
+            },
+        )
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(mock_transport_handler)) as client,
+        pytest.raises(PrivacyBoundaryError),
+    ):
+        run_scheduled_train(
+            cfg,
+            ScheduledTrainOptions(
+                adapter="none",
+                replay_buffer_path=replay_buffer_path(cfg),
+                public_frozen_dir=public_frozen,
+                lora_backend="synthetic-mock",
+                lora_export_dry_run=True,
+                ollama_importer_mode="mock",
+                publish_to_hf=True,
+                publish_dry_run=True,
+            ),
+            http_client=client,
+        )
+
