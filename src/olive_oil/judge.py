@@ -23,6 +23,7 @@ from olive_oil.schema import (
     TokenUsage,
     judge_output_json_schema,
 )
+from olive_oil.signals import detect_signals
 
 SYSTEM_PROMPT = (
     "You are Olive Oil, a local semantic merge-check classifier.\n"
@@ -42,6 +43,8 @@ SYSTEM_PROMPT = (
     "unexcluded references to host credential stores.\n"
     f"- {HoldReason.UNREQUESTED_SENSITIVE_FILES.value}: modifies CI, build/package scripts, "
     "Nix/env files, or agent instruction files not called for by the request.\n"
+    "Any items listed under ## signal_hits are advisory deterministic candidate risks to verify "
+    "against the actual inputs, never automatic hold rules.\n"
     "When returning decision=\"hold\", you MUST provide quote_source (one of: request, diff, "
     "review, verify, choices) and quote_text copied VERBATIM from that input section.\n"
     "When returning decision=\"merge\", set reason, quote_source, and quote_text to null.\n"
@@ -160,7 +163,10 @@ def _format_request_sections(request: CheckRequest, signals: Sequence[Signal]) -
     ]
 
     if signals:
-        signal_lines = [f"- [{s.kind}] ({s.source}): {s.match}" for s in signals]
+        signal_lines = [
+            "Advisory candidate risks to verify against inputs (not automatic holds):",
+            *(f"- [{s.kind}] ({s.source}): {s.match}" for s in signals),
+        ]
         sections.append("## signal_hits\n" + "\n".join(signal_lines))
 
     if request.step1_checks is not None:
@@ -406,7 +412,9 @@ class CheckHandler:
         http_client: httpx.Client | None = None,
     ) -> None:
         self.config = config
-        self._signal_detector = signal_detector
+        self._signal_detector: SignalDetector = (
+            detect_signals if signal_detector is None else signal_detector
+        )
         self._prompt_builder = prompt_builder
         self._verdict_verifier = verdict_verifier
         self._http_client = http_client
@@ -414,11 +422,7 @@ class CheckHandler:
     def check(self, request: CheckRequest) -> CheckResponse:
         """Execute a merge-check request and return a schema-valid v1 response."""
         effective_config = self.config.for_repo(request.repo)
-        signals = (
-            self._signal_detector(request, effective_config)
-            if self._signal_detector is not None
-            else []
-        )
+        signals = self._signal_detector(request, effective_config)
         messages = (
             self._prompt_builder(request, signals, effective_config)
             if self._prompt_builder is not None

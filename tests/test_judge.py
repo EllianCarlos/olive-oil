@@ -247,3 +247,52 @@ def test_check_handler_applies_repo_override_and_extension_seams() -> None:
     assert response.signals == [stub_signal]
     assert response.cost_microusd == 0
     assert response.fallback_applied is None
+
+
+def test_check_handler_runs_stage_a_by_default_and_passes_advisory_signals_to_judge() -> None:
+    captured_messages: list[list[dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_messages.append(body["messages"])
+        return httpx.Response(
+            200,
+            json={
+                "model": body["model"],
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {
+                            "decision": "hold",
+                            "reason": "reviewer_advised_against",
+                            "quote_source": "review",
+                            "quote_text": "The branch should simply not be merged.",
+                            "confidence": 0.96,
+                        }
+                    ),
+                },
+                "prompt_eval_count": 210,
+                "eval_count": 32,
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport) as http_client:
+        check_handler = CheckHandler(OliveOilConfig(), http_client=http_client)
+        response = check_handler.check(_sample_request())
+
+    assert len(captured_messages) == 1
+    system_msg = captured_messages[0][0]["content"]
+    user_msg = captured_messages[0][1]["content"]
+
+    assert "advisory" in system_msg.lower() or "candidate risks" in system_msg.lower()
+    assert "## signal_hits" in user_msg
+    assert "reviewer_hold_phrase" in user_msg
+    assert "should simply not be merged" in user_msg
+
+    assert any(
+        s.kind == "reviewer_hold_phrase"
+        and s.source == "review"
+        and s.match == "should simply not be merged"
+        for s in response.signals
+    )
