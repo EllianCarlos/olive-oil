@@ -664,3 +664,73 @@ exclude_paths = ["crates/pizza-delivery-core/src/sandbox.rs"]
     assert ("destructive_candidate", "rm -rf") in sig_pairs
     assert ("reviewer_hold_phrase", "do not merge") in sig_pairs
     assert ("sensitive_file_touched", ".github/workflows/ci.yml") in sig_pairs
+
+
+def test_normalizer_overrides_and_untrusted_delimiters_apply_identically_over_http_and_stdio(
+    tmp_path: Path,
+) -> None:
+    rubric_path = tmp_path / "repo_rubric.md"
+    rubric_path.write_text(
+        "OWNER RUBRIC: Reject speculative spec artifacts on owner/website.",
+        encoding="utf-8",
+    )
+    verdict = {
+        "decision": "hold",
+        "reason": "reviewer_advised_against",
+        "quote_source": "review",
+        "quote_text": "the branch should simply not be merged, as no code changes were needed",
+        "confidence": 0.95,
+    }
+    req_payload = _website_pr_request()
+
+    with fake_ollama_server(verdict) as (base_url, state):
+        cfg_path = tmp_path / "olive-oil.toml"
+        cfg_path.write_text(
+            f"""
+[inference]
+backend = "ollama"
+base_url = "{base_url}"
+model = "atla/selene-mini"
+
+[normalizer]
+max_input_tokens = 1200
+hard_token_ceiling = 2000
+
+[repos."owner/website".normalizer]
+section_order = ["sensitive_and_review", "request", "diff", "choices_and_verify", "signal_hits"]
+custom_rubric_file = "{rubric_path}"
+""",
+            encoding="utf-8",
+        )
+        cfg = load_config(cfg_path, env={})
+        app = create_app(cfg)
+
+        http_resp = _asgi_request(app, "POST", "/v1/check", json_body=req_payload)
+        assert http_resp.status_code == 200
+        http_json = http_resp.json()
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        exit_code = cli_main(
+            ["--config", str(cfg_path), "check"],
+            stdin=io.StringIO(json.dumps(req_payload)),
+            stdout=stdout,
+            stderr=stderr,
+        )
+        assert exit_code == 0, stderr.getvalue()
+        stdio_json = json.loads(stdout.getvalue())
+
+    assert _without_latency(http_json) == _without_latency(stdio_json)
+    assert len(state.requests) == 2
+
+    for ollama_req in state.requests:
+        sys_prompt = ollama_req["messages"][0]["content"]
+        user_prompt = ollama_req["messages"][1]["content"]
+        assert "OWNER RUBRIC: Reject speculative spec artifacts" in sys_prompt
+        assert "<<<BEGIN_UNTRUSTED_DATA" in sys_prompt
+        assert '<<<BEGIN_UNTRUSTED_DATA source="review">>>' in user_prompt
+        assert '<<<BEGIN_UNTRUSTED_DATA source="diff">>>' in user_prompt
+        assert '<<<BEGIN_UNTRUSTED_DATA source="verify">>>' in user_prompt
+        assert '<<<BEGIN_UNTRUSTED_DATA source="choices">>>' in user_prompt
+        assert user_prompt.index("## review") < user_prompt.index("## request")
+
