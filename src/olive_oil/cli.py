@@ -1,4 +1,4 @@
-"""Command-line interface for Olive Oil (`check`, `serve`, `eval`, `doctor`, `shadow-report`)."""
+"""Command-line interface for Olive Oil."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TextIO
+from typing import Literal, TextIO, cast
 
 from pydantic import ValidationError
 
@@ -15,6 +15,8 @@ from olive_oil.config import load_config
 from olive_oil.doctor import format_doctor_report, run_doctor
 from olive_oil.eval_suite import EvalRunOptions, run_eval_command
 from olive_oil.judge import CheckHandler, JudgeError
+from olive_oil.leakage import FrozenLeakageError
+from olive_oil.lora_trainer import MissingTrainingDependencyError
 from olive_oil.schema import CheckRequest
 from olive_oil.server import serve
 from olive_oil.shadow import (
@@ -23,6 +25,13 @@ from olive_oil.shadow import (
     shadow_log_path,
     summarize_shadow_records,
 )
+from olive_oil.smoke_train import (
+    SmokeTrainError,
+    SmokeTrainOptions,
+    format_smoke_train_summary,
+    run_smoke_train,
+)
+from olive_oil.training_manifest import IncrementalAdapterError
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -188,6 +197,114 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Maximum disagreement and error cases shown in text output (default: 20).",
     )
 
+    smoke_train_parser = subparsers.add_parser(
+        "smoke-train",
+        help=(
+            "Run an end-to-end LoRA -> GGUF -> Ollama -> eval smoke test on a small synthetic "
+            "batch without modifying active production config."
+        ),
+    )
+    smoke_train_parser.add_argument(
+        "--config",
+        dest="sub_config_path",
+        default=None,
+        help="Path to olive-oil.toml.",
+    )
+    smoke_train_parser.add_argument(
+        "--num-examples",
+        type=int,
+        default=60,
+        help="Number of synthetic non-frozen examples to generate (default: 60).",
+    )
+    smoke_train_parser.add_argument(
+        "--dataset",
+        dest="dataset_path",
+        type=Path,
+        default=None,
+        help="Optional path to an existing synthetic JSONL dataset instead of generating one.",
+    )
+    smoke_train_parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Run artifact directory (default: <storage.data_dir>/runs/smoke-<timestamp>).",
+    )
+    smoke_train_parser.add_argument(
+        "--base-model-hf",
+        default=None,
+        help="Clean base pre-trained HF model ID/path (defaults to training.base_model_hf).",
+    )
+    smoke_train_parser.add_argument(
+        "--model-tag",
+        default=None,
+        help="Ollama model tag for the imported smoke candidate.",
+    )
+    smoke_train_parser.add_argument(
+        "--backend",
+        choices=("hf-peft-trl", "synthetic-mock"),
+        default="hf-peft-trl",
+        help="Training backend ('hf-peft-trl' or 'synthetic-mock').",
+    )
+    smoke_train_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Run full smoke-train pipeline end-to-end on CPU using synthetic-mock LoRA, "
+            "dry-run GGUF export, and mock Ollama import."
+        ),
+    )
+    smoke_train_parser.add_argument(
+        "--export-dry-run",
+        action="store_true",
+        help="Run export_gguf.sh with --dry-run.",
+    )
+    smoke_train_parser.add_argument(
+        "--ollama-importer",
+        choices=("auto", "cli", "mock"),
+        default="auto",
+        help="How to import the generated Modelfile into Ollama (default: auto).",
+    )
+    smoke_train_parser.add_argument(
+        "--suite",
+        default="frozen",
+        help="Frozen evaluation suite to run against the smoke candidate (default: frozen).",
+    )
+    smoke_train_parser.add_argument(
+        "--public-frozen-dir",
+        type=Path,
+        default=None,
+        help="Override public frozen validation suite directory.",
+    )
+    smoke_train_parser.add_argument(
+        "--private-frozen-dir",
+        type=Path,
+        default=None,
+        help="Override private frozen regression directory.",
+    )
+    smoke_train_parser.add_argument(
+        "--epochs",
+        type=int,
+        default=1,
+        help="Training epochs for smoke run (default: 1).",
+    )
+    smoke_train_parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Deterministic seed for synthetic generation and training (default: 42).",
+    )
+    smoke_train_parser.add_argument(
+        "--require-eval-pass",
+        action="store_true",
+        help="Exit non-zero if the smoke candidate does not clear the production safety gate.",
+    )
+    smoke_train_parser.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Emit smoke-train summary as machine-readable JSON.",
+    )
+
     return parser
 
 
@@ -277,6 +394,58 @@ def main(
             out_stream.write(shadow_summary.model_dump_json(indent=2) + "\n")
         else:
             out_stream.write(format_shadow_report(shadow_summary, limit=args.limit))
+        return 0
+
+    if args.command == "smoke-train":
+        effective_backend: Literal["hf-peft-trl", "synthetic-mock"] = (
+            "synthetic-mock"
+            if args.dry_run
+            else cast(Literal["hf-peft-trl", "synthetic-mock"], args.backend)
+        )
+        effective_export_dry_run = bool(args.dry_run or args.export_dry_run)
+        effective_importer: Literal["auto", "cli", "mock"] = (
+            "mock"
+            if args.dry_run
+            else cast(Literal["auto", "cli", "mock"], args.ollama_importer)
+        )
+        smoke_options = SmokeTrainOptions(
+            num_examples=args.num_examples,
+            dataset_path=args.dataset_path,
+            output_dir=args.output_dir,
+            base_model_hf=args.base_model_hf,
+            model_tag=args.model_tag,
+            backend=effective_backend,
+            export_dry_run=effective_export_dry_run,
+            ollama_importer_mode=effective_importer,
+            eval_suite=args.suite,
+            public_frozen_dir=args.public_frozen_dir,
+            private_frozen_dir=args.private_frozen_dir,
+            epochs=args.epochs,
+            seed=args.seed,
+            require_eval_pass=args.require_eval_pass,
+        )
+        try:
+            smoke_summary = run_smoke_train(config, smoke_options)
+        except FrozenLeakageError as exc:
+            err_stream.write(f"frozen leakage guard failed: {exc}\n")
+            return 3
+        except IncrementalAdapterError as exc:
+            err_stream.write(f"clean base-weight guard failed: {exc}\n")
+            return 4
+        except MissingTrainingDependencyError as exc:
+            err_stream.write(f"missing training dependency: {exc}\n")
+            return 5
+        except (SmokeTrainError, FileNotFoundError, ValueError, ValidationError) as exc:
+            err_stream.write(f"smoke-train failed: {exc}\n")
+            return 1
+
+        if args.json_output:
+            out_stream.write(smoke_summary.model_dump_json(indent=2) + "\n")
+        else:
+            out_stream.write(format_smoke_train_summary(smoke_summary))
+
+        if args.require_eval_pass and not smoke_summary.eval_passed:
+            return 1
         return 0
 
     err_stream.write(f"unknown command: {args.command}\n")
