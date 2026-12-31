@@ -23,7 +23,7 @@ from olive_oil.schema import (
     TokenUsage,
     judge_output_json_schema,
 )
-from olive_oil.signals import detect_signals
+from olive_oil.signals import SignalHit, detect_signal_hits
 
 SYSTEM_PROMPT = (
     "You are Olive Oil, a local semantic merge-check classifier.\n"
@@ -394,6 +394,18 @@ class JudgeClient:
         return content, model, tokens
 
 
+def _deduplicate_signal_hits(hits: Sequence[SignalHit]) -> list[Signal]:
+    seen: set[tuple[str, str, str]] = set()
+    signals: list[Signal] = []
+    for hit in hits:
+        sig = hit.to_signal()
+        key = (sig.kind, sig.source, sig.match)
+        if key not in seen:
+            seen.add(key)
+            signals.append(sig)
+    return signals
+
+
 class CheckHandler:
     """Single core merge-check handler shared by both stdio CLI and HTTP sidecar transports.
 
@@ -412,9 +424,7 @@ class CheckHandler:
         http_client: httpx.Client | None = None,
     ) -> None:
         self.config = config
-        self._signal_detector: SignalDetector = (
-            detect_signals if signal_detector is None else signal_detector
-        )
+        self._signal_detector = signal_detector
         self._prompt_builder = prompt_builder
         self._verdict_verifier = verdict_verifier
         self._http_client = http_client
@@ -422,12 +432,28 @@ class CheckHandler:
     def check(self, request: CheckRequest) -> CheckResponse:
         """Execute a merge-check request and return a schema-valid v1 response."""
         effective_config = self.config.for_repo(request.repo)
-        signals = self._signal_detector(request, effective_config)
-        messages = (
-            self._prompt_builder(request, signals, effective_config)
-            if self._prompt_builder is not None
-            else build_judge_messages(request, signals)
-        )
+        if self._signal_detector is not None:
+            signal_hits: list[SignalHit] | None = None
+            signals = self._signal_detector(request, effective_config)
+        else:
+            signal_hits = detect_signal_hits(request, effective_config)
+            signals = _deduplicate_signal_hits(signal_hits)
+
+        allowed_sections: dict[QuoteSource, str] | None = None
+        if self._prompt_builder is not None:
+            messages = self._prompt_builder(request, signals, effective_config)
+        else:
+            from olive_oil.normalize import normalize_request
+
+            normalized = normalize_request(
+                request,
+                signals,
+                effective_config,
+                signal_hits=signal_hits,
+            )
+            messages = normalized.messages
+            allowed_sections = normalized.allowed_sections
+
         client = JudgeClient(effective_config.inference, http_client=self._http_client)
 
         if self._verdict_verifier is not None:
@@ -435,4 +461,11 @@ class CheckHandler:
 
         from olive_oil.verify import verify_with_retry
 
-        return verify_with_retry(request, signals, client, effective_config, messages)
+        return verify_with_retry(
+            request,
+            signals,
+            client,
+            effective_config,
+            messages,
+            allowed_sections=allowed_sections,
+        )
