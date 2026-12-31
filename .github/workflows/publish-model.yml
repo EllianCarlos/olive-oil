@@ -1,0 +1,237 @@
+name: Publish Model to Hugging Face Hub
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_path:
+        description: "Local/workspace directory containing training-manifest.json, eval-report.json, adapter/, and gguf/"
+        required: false
+        default: "release-bundle"
+        type: string
+      artifact_uri:
+        description: "Optional cloud object-storage URI (s3://... or gs://...) containing the training run bundle"
+        required: false
+        default: ""
+        type: string
+      hf_repo:
+        description: "Target Hugging Face model repository (e.g. EllianCarlos/olive-oil-merge-check)"
+        required: true
+        type: string
+      hf_private:
+        description: "Publish to a private Hugging Face repository (MUST be true when trained on private ledger data)"
+        required: true
+        default: true
+        type: boolean
+      release_tag:
+        description: "Optional release tag label recorded in the Model Card (e.g. model-v0.1.0)"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Run all safety-gate, privacy-boundary, and Model Card staging checks without uploading"
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "model-v*"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Safety Gate, Privacy Check & HF Upload
+    runs-on: ubuntu-latest
+    # Requires manual reviewer approval in repository Settings -> Environments -> model-release.
+    environment: model-release
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install olive-oil and Hugging Face CLI
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e . "huggingface_hub[cli]>=0.25"
+
+      - name: Resolve release parameters
+        id: params
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_BUNDLE_PATH: ${{ inputs.bundle_path }}
+          INPUT_ARTIFACT_URI: ${{ inputs.artifact_uri }}
+          INPUT_HF_REPO: ${{ inputs.hf_repo }}
+          INPUT_HF_PRIVATE: ${{ inputs.hf_private }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          VAR_HF_REPO: ${{ vars.OLIVE_OIL_HF_REPO }}
+          VAR_HF_PRIVATE: ${{ vars.OLIVE_OIL_HF_PRIVATE }}
+          VAR_ARTIFACT_URI: ${{ vars.OLIVE_OIL_ARTIFACT_URI }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            BUNDLE_DIR="${INPUT_BUNDLE_PATH:-release-bundle}"
+            ARTIFACT_URI="${INPUT_ARTIFACT_URI}"
+            HF_REPO="${INPUT_HF_REPO}"
+            HF_PRIVATE="${INPUT_HF_PRIVATE:-true}"
+            RELEASE_TAG="${INPUT_RELEASE_TAG}"
+            DRY_RUN="${INPUT_DRY_RUN:-false}"
+          else
+            BUNDLE_DIR="release-bundle"
+            ARTIFACT_URI="${VAR_ARTIFACT_URI}"
+            HF_REPO="${VAR_HF_REPO}"
+            HF_PRIVATE="${VAR_HF_PRIVATE:-true}"
+            RELEASE_TAG="${REF_NAME}"
+            DRY_RUN="false"
+          fi
+
+          if [[ -z "${HF_REPO}" ]]; then
+            echo "error: target Hugging Face repository is required (set workflow input hf_repo or repository variable OLIVE_OIL_HF_REPO)" >&2
+            exit 2
+          fi
+
+          if [[ "${HF_PRIVATE}" != "true" && "${HF_PRIVATE}" != "false" ]]; then
+            echo "error: hf_private must be 'true' or 'false', got '${HF_PRIVATE}'" >&2
+            exit 2
+          fi
+
+          {
+            echo "bundle_dir=${BUNDLE_DIR}"
+            echo "artifact_uri=${ARTIFACT_URI}"
+            echo "hf_repo=${HF_REPO}"
+            echo "hf_private=${HF_PRIVATE}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "dry_run=${DRY_RUN}"
+            echo "staging_dir=${RUNNER_TEMP}/olive-oil-hf-staging"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Fetch training bundle from cloud artifact storage (optional)
+        if: steps.params.outputs.artifact_uri != ''
+        env:
+          ARTIFACT_URI: ${{ steps.params.outputs.artifact_uri }}
+          BUNDLE_DIR: ${{ steps.params.outputs.bundle_dir }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${BUNDLE_DIR}"
+          case "${ARTIFACT_URI}" in
+            s3://*)
+              aws s3 sync "${ARTIFACT_URI}" "${BUNDLE_DIR}"
+              ;;
+            gs://*)
+              gsutil -m rsync -r "${ARTIFACT_URI}" "${BUNDLE_DIR}"
+              ;;
+            *)
+              echo "error: unsupported artifact_uri scheme '${ARTIFACT_URI}' (expected s3:// or gs://)" >&2
+              exit 2
+              ;;
+          esac
+
+      - name: Enforce safety gate, privacy boundary, and generate Apache-2.0 Model Card
+        env:
+          BUNDLE_DIR: ${{ steps.params.outputs.bundle_dir }}
+          HF_REPO: ${{ steps.params.outputs.hf_repo }}
+          HF_PRIVATE: ${{ steps.params.outputs.hf_private }}
+          RELEASE_TAG: ${{ steps.params.outputs.release_tag }}
+          STAGING_DIR: ${{ steps.params.outputs.staging_dir }}
+        run: |
+          set -euo pipefail
+
+          MANIFEST_PATH="${BUNDLE_DIR}/training-manifest.json"
+          EVAL_REPORT_PATH="${BUNDLE_DIR}/eval/eval-report.json"
+          if [[ ! -f "${EVAL_REPORT_PATH}" && -f "${BUNDLE_DIR}/eval-report.json" ]]; then
+            EVAL_REPORT_PATH="${BUNDLE_DIR}/eval-report.json"
+          fi
+
+          ARGS=(
+            --manifest "${MANIFEST_PATH}"
+            --eval-report "${EVAL_REPORT_PATH}"
+            --hf-repo "${HF_REPO}"
+            --staging-dir "${STAGING_DIR}"
+            --dry-run
+          )
+
+          if [[ "${HF_PRIVATE}" == "true" ]]; then
+            ARGS+=(--private)
+          else
+            ARGS+=(--public)
+          fi
+
+          if [[ -n "${RELEASE_TAG}" ]]; then
+            ARGS+=(--release-tag "${RELEASE_TAG}")
+          fi
+
+          python training/publish_model.py "${ARGS[@]}"
+
+      - name: Upload staged artifacts and Model Card to Hugging Face Hub
+        if: steps.params.outputs.dry_run != 'true'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: ${{ steps.params.outputs.hf_repo }}
+          HF_PRIVATE: ${{ steps.params.outputs.hf_private }}
+          RELEASE_TAG: ${{ steps.params.outputs.release_tag }}
+          STAGING_DIR: ${{ steps.params.outputs.staging_dir }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${HF_TOKEN:-}" ]]; then
+            echo "error: secrets.HF_TOKEN is not configured in environment 'model-release'" >&2
+            exit 1
+          fi
+
+          # Ensure target repo exists and verify remote visibility matches privacy policy
+          # before uploading any weights or quantized GGUFs.
+          python - <<'PY'
+          import os
+          import sys
+          from huggingface_hub import HfApi
+
+          repo_id = os.environ["HF_REPO"]
+          want_private = os.environ["HF_PRIVATE"] == "true"
+          token = os.environ["HF_TOKEN"]
+
+          api = HfApi(token=token)
+          api.create_repo(repo_id=repo_id, repo_type="model", private=want_private, exist_ok=True)
+          info = api.repo_info(repo_id=repo_id, repo_type="model")
+          if want_private and not info.private:
+              print(
+                  f"error: privacy boundary refused upload — remote Hugging Face repo "
+                  f"'{repo_id}' already exists with private=False while hf_private=true",
+                  file=sys.stderr,
+              )
+              sys.exit(3)
+          PY
+
+          COMMIT_MSG="Publish Olive Oil model${RELEASE_TAG:+ (${RELEASE_TAG})}"
+          UPLOAD_ARGS=(
+            "${HF_REPO}"
+            "${STAGING_DIR}"
+            "."
+            --repo-type model
+            --commit-message "${COMMIT_MSG}"
+          )
+          if [[ "${HF_PRIVATE}" == "true" ]]; then
+            UPLOAD_ARGS+=(--private)
+          fi
+
+          huggingface-cli upload "${UPLOAD_ARGS[@]}"
+
+      - name: Upload Model Card and audit reports as workflow artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-release-audit-${{ steps.params.outputs.release_tag || github.run_id }}
+          path: |
+            ${{ steps.params.outputs.staging_dir }}/README.md
+            ${{ steps.params.outputs.staging_dir }}/eval-report.json
+            ${{ steps.params.outputs.staging_dir }}/training-manifest.json
+          if-no-files-found: ignore
+          retention-days: 30

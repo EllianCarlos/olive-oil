@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "olive-oil"
+version = "0.1.0"
+description = "Local semantic merge-check classifier service and scheduled learning pipeline"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.111",
+    "httpx>=0.27",
+    "pydantic>=2.7",
+    "uvicorn>=0.30",
+]
+
+[project.optional-dependencies]
+dev = [
+    "mypy>=1.11",
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+training = [
+    "accelerate>=0.33",
+    "datasets>=2.20",
+    "peft>=0.12",
+    "torch>=2.2",
+    "transformers>=4.44",
+    "trl>=0.10",
+]
+setfit = [
+    "datasets>=2.20",
+    "sentence-transformers>=3.0",
+    "setfit>=1.0",
+]
+
+[project.scripts]
+olive-oil = "olive_oil.cli:entrypoint"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+mypy_path = "src"
+packages = ["olive_oil"]
+warn_unused_configs = true
