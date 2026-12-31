@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 from pydantic import ValidationError
@@ -24,6 +25,11 @@ from olive_oil.schema import (
     judge_output_json_schema,
 )
 from olive_oil.signals import SignalHit, detect_signal_hits
+
+if TYPE_CHECKING:
+    from olive_oil.shadow import ShadowMode, ShadowRunner
+
+logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = (
     "You are Olive Oil, a local semantic merge-check classifier.\n"
@@ -410,8 +416,8 @@ class CheckHandler:
     """Single core merge-check handler shared by both stdio CLI and HTTP sidecar transports.
 
     Exposes typed extension seams for Stage A pre-signals (Ticket #2),
-    Stage C quote verification & retry/fallback (Ticket #3), and
-    configurable input normalization (Ticket #4).
+    Stage C quote verification & retry/fallback (Ticket #3),
+    configurable input normalization (Ticket #4), and shadow-mode execution (Ticket #10).
     """
 
     def __init__(
@@ -422,14 +428,37 @@ class CheckHandler:
         prompt_builder: PromptBuilder | None = None,
         verdict_verifier: VerdictVerifier | None = None,
         http_client: httpx.Client | None = None,
+        shadow_runner: ShadowRunner | None = None,
+        shadow_mode: ShadowMode = "live",
+        shadow_async: bool = True,
     ) -> None:
         self.config = config
         self._signal_detector = signal_detector
         self._prompt_builder = prompt_builder
         self._verdict_verifier = verdict_verifier
         self._http_client = http_client
+        self._shadow_runner = shadow_runner
+        self._shadow_mode: ShadowMode = shadow_mode
+        self._shadow_async = shadow_async
 
-    def check(self, request: CheckRequest) -> CheckResponse:
+    @property
+    def shadow_runner(self) -> ShadowRunner | None:
+        """Return the active ShadowRunner if initialized."""
+        return self._shadow_runner
+
+    def wait_for_shadow(self, timeout: float | None = None) -> bool:
+        """Wait for any in-flight background shadow tasks dispatched by this handler."""
+        if self._shadow_runner is None:
+            return True
+        return self._shadow_runner.wait(timeout=timeout)
+
+    def check(
+        self,
+        request: CheckRequest,
+        *,
+        shadow_mode: Literal["live", "replay"] | None = None,
+        shadow_async: bool | None = None,
+    ) -> CheckResponse:
         """Execute a merge-check request and return a schema-valid v1 response."""
         effective_config = self.config.for_repo(request.repo)
         if self._signal_detector is not None:
@@ -457,15 +486,40 @@ class CheckHandler:
         client = JudgeClient(effective_config.inference, http_client=self._http_client)
 
         if self._verdict_verifier is not None:
-            return self._verdict_verifier(request, signals, client, effective_config, messages)
+            response = self._verdict_verifier(
+                request, signals, client, effective_config, messages
+            )
+        else:
+            from olive_oil.verify import verify_with_retry
 
-        from olive_oil.verify import verify_with_retry
+            response = verify_with_retry(
+                request,
+                signals,
+                client,
+                effective_config,
+                messages,
+                allowed_sections=allowed_sections,
+            )
 
-        return verify_with_retry(
-            request,
-            signals,
-            client,
-            effective_config,
-            messages,
-            allowed_sections=allowed_sections,
-        )
+        if effective_config.inference.shadow_model.strip():
+            try:
+                if self._shadow_runner is None:
+                    from olive_oil.shadow import ShadowRunner
+
+                    self._shadow_runner = ShadowRunner()
+                self._shadow_runner.dispatch(
+                    request=request,
+                    active_response=response,
+                    signals=signals,
+                    messages=messages,
+                    allowed_sections=allowed_sections,
+                    effective_config=effective_config,
+                    mode=self._shadow_mode if shadow_mode is None else shadow_mode,
+                    async_execution=self._shadow_async if shadow_async is None else shadow_async,
+                    http_client=self._http_client,
+                    verdict_verifier=self._verdict_verifier,
+                )
+            except Exception:
+                logger.warning("Failed to dispatch shadow execution", exc_info=True)
+
+        return response

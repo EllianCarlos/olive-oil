@@ -18,6 +18,7 @@ def create_app(
     """Create the FastAPI application backed by the shared CheckHandler."""
     active_handler = handler or CheckHandler(config)
     app = FastAPI(title="Olive Oil Merge-Check Sidecar", version="0.1.0")
+    app.state.check_handler = active_handler
 
     @app.get("/v1/health", response_model=HealthResponse)
     def health() -> HealthResponse:
