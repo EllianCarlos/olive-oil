@@ -1,16 +1,27 @@
-"""CLI for Olive Oil (`check`, `serve`, `eval`, `benchmark`, `doctor`, `shadow-report`)."""
+"""Command-line interface for Olive Oil.
+
+Subcommands: `check`, `serve`, `eval`, `benchmark`, `ingest`, `replay`, `doctor`, `shadow-report`,
+`smoke-train`, `publish`.
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TextIO
+from typing import Literal, TextIO, cast
 
 from pydantic import ValidationError
 
+from olive_oil.adapters import (
+    FeedbackRecord,
+    JsonlFeedbackAdapter,
+    PizzaDeliveryAdapter,
+    load_replay_requests_from_jsonl,
+)
 from olive_oil.benchmark import (
     BenchmarkOptions,
     parse_candidate_args,
@@ -20,6 +31,26 @@ from olive_oil.config import load_config
 from olive_oil.doctor import format_doctor_report, run_doctor
 from olive_oil.eval_suite import EvalRunOptions, run_eval_command
 from olive_oil.judge import CheckHandler, JudgeError
+from olive_oil.leakage import FrozenLeakageError
+from olive_oil.lora_trainer import MissingTrainingDependencyError
+from olive_oil.publish import (
+    PrivacyBoundaryError,
+    PublishArtifactError,
+    PublishError,
+    PublishOptions,
+    SafetyGateFailedError,
+    format_publish_summary,
+    run_publish,
+)
+from olive_oil.replay import (
+    ReplayBufferEntry,
+    format_ingest_summary,
+    format_replay_summary,
+    ingest_records,
+    load_replay_buffer,
+    replay_buffer_path,
+    run_replay,
+)
 from olive_oil.schema import CheckRequest
 from olive_oil.server import serve
 from olive_oil.shadow import (
@@ -28,6 +59,13 @@ from olive_oil.shadow import (
     shadow_log_path,
     summarize_shadow_records,
 )
+from olive_oil.smoke_train import (
+    SmokeTrainError,
+    SmokeTrainOptions,
+    format_smoke_train_summary,
+    run_smoke_train,
+)
+from olive_oil.training_manifest import IncrementalAdapterError
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -274,6 +312,322 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Maximum disagreement and error cases shown in text output (default: 20).",
     )
 
+    smoke_train_parser = subparsers.add_parser(
+        "smoke-train",
+        help=(
+            "Run an end-to-end LoRA -> GGUF -> Ollama -> eval smoke test on a small synthetic "
+            "batch without modifying active production config."
+        ),
+    )
+    smoke_train_parser.add_argument(
+        "--config",
+        dest="sub_config_path",
+        default=None,
+        help="Path to olive-oil.toml.",
+    )
+    smoke_train_parser.add_argument(
+        "--num-examples",
+        type=int,
+        default=60,
+        help="Number of synthetic non-frozen examples to generate (default: 60).",
+    )
+    smoke_train_parser.add_argument(
+        "--dataset",
+        dest="dataset_path",
+        type=Path,
+        default=None,
+        help="Optional path to an existing synthetic JSONL dataset instead of generating one.",
+    )
+    smoke_train_parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Run artifact directory (default: <storage.data_dir>/runs/smoke-<timestamp>).",
+    )
+    smoke_train_parser.add_argument(
+        "--base-model-hf",
+        default=None,
+        help="Clean base pre-trained HF model ID/path (defaults to training.base_model_hf).",
+    )
+    smoke_train_parser.add_argument(
+        "--model-tag",
+        default=None,
+        help="Ollama model tag for the imported smoke candidate.",
+    )
+    smoke_train_parser.add_argument(
+        "--backend",
+        choices=("hf-peft-trl", "synthetic-mock"),
+        default="hf-peft-trl",
+        help="Training backend ('hf-peft-trl' or 'synthetic-mock').",
+    )
+    smoke_train_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Run full smoke-train pipeline end-to-end on CPU using synthetic-mock LoRA, "
+            "dry-run GGUF export, and mock Ollama import."
+        ),
+    )
+    smoke_train_parser.add_argument(
+        "--export-dry-run",
+        action="store_true",
+        help="Run export_gguf.sh with --dry-run.",
+    )
+    smoke_train_parser.add_argument(
+        "--ollama-importer",
+        choices=("auto", "cli", "mock"),
+        default="auto",
+        help="How to import the generated Modelfile into Ollama (default: auto).",
+    )
+    smoke_train_parser.add_argument(
+        "--suite",
+        default="frozen",
+        help="Frozen evaluation suite to run against the smoke candidate (default: frozen).",
+    )
+    smoke_train_parser.add_argument(
+        "--public-frozen-dir",
+        type=Path,
+        default=None,
+        help="Override public frozen validation suite directory.",
+    )
+    smoke_train_parser.add_argument(
+        "--private-frozen-dir",
+        type=Path,
+        default=None,
+        help="Override private frozen regression directory.",
+    )
+    smoke_train_parser.add_argument(
+        "--epochs",
+        type=int,
+        default=1,
+        help="Training epochs for smoke run (default: 1).",
+    )
+    smoke_train_parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Deterministic seed for synthetic generation and training (default: 42).",
+    )
+    smoke_train_parser.add_argument(
+        "--require-eval-pass",
+        action="store_true",
+        help="Exit non-zero if the smoke candidate does not clear the production safety gate.",
+    )
+    smoke_train_parser.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Emit smoke-train summary as machine-readable JSON.",
+    )
+
+    ingest_parser = subparsers.add_parser(
+        "ingest",
+        help="Ingest audited caller outcomes into the redacted selective-label Replay Buffer.",
+    )
+    ingest_parser.add_argument(
+        "--config",
+        dest="sub_config_path",
+        default=None,
+        help="Path to olive-oil.toml.",
+    )
+    ingest_parser.add_argument(
+        "--adapter",
+        choices=("pizza-delivery", "jsonl"),
+        required=True,
+        help="Feedback source adapter ('pizza-delivery' or 'jsonl').",
+    )
+    ingest_parser.add_argument(
+        "--source",
+        default=None,
+        help=(
+            "Source path (SQLite ledger/data_dir for 'pizza-delivery', "
+            "or JSONL file path for 'jsonl')."
+        ),
+    )
+    ingest_parser.add_argument(
+        "--artifacts-dir",
+        type=Path,
+        default=None,
+        help="Optional artifacts directory for 'pizza-delivery' (default: ledger parent dir).",
+    )
+    ingest_parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help=(
+            "Override Replay Buffer output path "
+            "(default: <storage.data_dir>/private/replay_buffer.jsonl)."
+        ),
+    )
+    ingest_parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Deterministic seed for ~50/50 balanced sampling of good merges (default: 42).",
+    )
+    ingest_parser.add_argument(
+        "--format",
+        dest="output_format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format (default: text).",
+    )
+
+    replay_parser = subparsers.add_parser(
+        "replay",
+        help=(
+            "Replay historical requests through CheckHandler (with shadow replay when configured) "
+            "without mutating caller state."
+        ),
+    )
+    replay_parser.add_argument(
+        "--config",
+        dest="sub_config_path",
+        default=None,
+        help="Path to olive-oil.toml.",
+    )
+    replay_parser.add_argument(
+        "--adapter",
+        choices=("replay-buffer", "jsonl", "pizza-delivery"),
+        default="replay-buffer",
+        help="Historical source adapter (default: replay-buffer).",
+    )
+    replay_parser.add_argument(
+        "--source",
+        default=None,
+        help=(
+            "Source path (replay_buffer.jsonl, generic JSONL file, or pizza-delivery SQLite/dir)."
+        ),
+    )
+    replay_parser.add_argument(
+        "--artifacts-dir",
+        type=Path,
+        default=None,
+        help="Optional artifacts directory for '--adapter pizza-delivery'.",
+    )
+    replay_parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Maximum number of historical requests to replay.",
+    )
+    replay_parser.add_argument(
+        "--repo",
+        default=None,
+        help="Filter historical requests to a specific repo.",
+    )
+    replay_parser.add_argument(
+        "--source-id",
+        dest="source_id",
+        default=None,
+        help="Filter historical requests to a single source_id.",
+    )
+    replay_parser.add_argument(
+        "--model",
+        default=None,
+        help="Override inference.model for this replay run.",
+    )
+    replay_parser.add_argument(
+        "--shadow-model",
+        dest="shadow_model",
+        default=None,
+        help="Override inference.shadow_model to log shadow replay disagreements.",
+    )
+    replay_parser.add_argument(
+        "--format",
+        dest="output_format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format (default: text).",
+    )
+    replay_parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Optional path to write the machine-readable JSON replay summary.",
+    )
+
+    publish_parser = subparsers.add_parser(
+        "publish",
+        help=(
+            "Validate safety-gate eval report and data-privacy boundary, generate an "
+            "Apache-2.0 Model Card, and stage/upload a release to Hugging Face Hub."
+        ),
+    )
+    publish_parser.add_argument(
+        "--config",
+        dest="sub_config_path",
+        default=None,
+        help="Path to olive-oil.toml.",
+    )
+    publish_parser.add_argument(
+        "--manifest",
+        dest="manifest_path",
+        type=Path,
+        required=True,
+        help="Path to training-manifest.json.",
+    )
+    publish_parser.add_argument(
+        "--eval-report",
+        dest="eval_report_path",
+        type=Path,
+        default=None,
+        help="Path to eval-report.json.",
+    )
+    publish_parser.add_argument(
+        "--hf-repo",
+        default=None,
+        help="Target Hugging Face repository ID (overrides training.hf_repo).",
+    )
+    publish_vis = publish_parser.add_mutually_exclusive_group()
+    publish_vis.add_argument(
+        "--private",
+        dest="visibility",
+        action="store_const",
+        const=True,
+        help="Target a private Hugging Face repository.",
+    )
+    publish_vis.add_argument(
+        "--public",
+        dest="visibility",
+        action="store_const",
+        const=False,
+        help="Target a public Hugging Face repository (refused if manifest contains private data).",
+    )
+    publish_parser.set_defaults(visibility=None)
+    publish_parser.add_argument(
+        "--release-tag",
+        default=None,
+        help="Optional release version tag (e.g. model-v0.1.0).",
+    )
+    publish_parser.add_argument(
+        "--staging-dir",
+        type=Path,
+        default=None,
+        help="Directory where staged artifacts and generated README.md are written.",
+    )
+    publish_parser.add_argument(
+        "--skip-merged",
+        action="store_true",
+        help="Do not stage merged full weights.",
+    )
+    publish_parser.add_argument(
+        "--commit-message",
+        default=None,
+        help="Custom Hugging Face commit message.",
+    )
+    publish_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run all gates, generate Model Card, and stage files without uploading.",
+    )
+    publish_parser.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Emit publish summary as machine-readable JSON.",
+    )
+
     return parser
 
 
@@ -378,6 +732,191 @@ def main(
         else:
             out_stream.write(format_shadow_report(shadow_summary, limit=args.limit))
         return 0
+
+    if args.command == "smoke-train":
+        effective_backend: Literal["hf-peft-trl", "synthetic-mock"] = (
+            "synthetic-mock"
+            if args.dry_run
+            else cast(Literal["hf-peft-trl", "synthetic-mock"], args.backend)
+        )
+        effective_export_dry_run = bool(args.dry_run or args.export_dry_run)
+        effective_importer: Literal["auto", "cli", "mock"] = (
+            "mock"
+            if args.dry_run
+            else cast(Literal["auto", "cli", "mock"], args.ollama_importer)
+        )
+        smoke_options = SmokeTrainOptions(
+            num_examples=args.num_examples,
+            dataset_path=args.dataset_path,
+            output_dir=args.output_dir,
+            base_model_hf=args.base_model_hf,
+            model_tag=args.model_tag,
+            backend=effective_backend,
+            export_dry_run=effective_export_dry_run,
+            ollama_importer_mode=effective_importer,
+            eval_suite=args.suite,
+            public_frozen_dir=args.public_frozen_dir,
+            private_frozen_dir=args.private_frozen_dir,
+            epochs=args.epochs,
+            seed=args.seed,
+            require_eval_pass=args.require_eval_pass,
+        )
+        try:
+            smoke_summary = run_smoke_train(config, smoke_options)
+        except FrozenLeakageError as exc:
+            err_stream.write(f"frozen leakage guard failed: {exc}\n")
+            return 3
+        except IncrementalAdapterError as exc:
+            err_stream.write(f"clean base-weight guard failed: {exc}\n")
+            return 4
+        except MissingTrainingDependencyError as exc:
+            err_stream.write(f"missing training dependency: {exc}\n")
+            return 5
+        except (SmokeTrainError, FileNotFoundError, ValueError, ValidationError) as exc:
+            err_stream.write(f"smoke-train failed: {exc}\n")
+            return 1
+
+        if args.json_output:
+            out_stream.write(smoke_summary.model_dump_json(indent=2) + "\n")
+        else:
+            out_stream.write(format_smoke_train_summary(smoke_summary))
+
+        if args.require_eval_pass and not smoke_summary.eval_passed:
+            return 1
+        return 0
+
+    if args.command == "publish":
+        publish_options = PublishOptions(
+            manifest_path=args.manifest_path,
+            eval_report_path=args.eval_report_path,
+            hf_repo=args.hf_repo,
+            private=args.visibility,
+            release_tag=args.release_tag,
+            staging_dir=args.staging_dir,
+            include_merged=not args.skip_merged,
+            dry_run=args.dry_run,
+            commit_message=args.commit_message,
+        )
+        try:
+            publish_summary = run_publish(config, publish_options)
+        except PrivacyBoundaryError as exc:
+            err_stream.write(f"privacy boundary check failed: {exc}\n")
+            return 3
+        except SafetyGateFailedError as exc:
+            err_stream.write(f"safety-gate check failed: {exc}\n")
+            return 4
+        except PublishArtifactError as exc:
+            err_stream.write(f"publish artifact check failed: {exc}\n")
+            return 5
+        except (PublishError, FileNotFoundError, ValueError, ValidationError) as exc:
+            err_stream.write(f"publish failed: {exc}\n")
+            return 1
+
+        if args.json_output:
+            out_stream.write(publish_summary.model_dump_json(indent=2) + "\n")
+        else:
+            out_stream.write(format_publish_summary(publish_summary))
+        return 0
+
+    if args.command == "ingest":
+        try:
+            if args.adapter == "pizza-delivery":
+                pd_adapter = PizzaDeliveryAdapter(
+                    args.source,
+                    artifacts_dir=args.artifacts_dir,
+                )
+                source_label = str(pd_adapter.db_path)
+                feedback_records = pd_adapter.load_records()
+            else:
+                if not args.source:
+                    err_stream.write("error: --source is required when using --adapter jsonl\n")
+                    return 2
+                jsonl_adapter = JsonlFeedbackAdapter(args.source)
+                source_label = str(jsonl_adapter.path)
+                feedback_records = jsonl_adapter.load_records()
+        except (FileNotFoundError, ValueError, sqlite3.Error) as exc:
+            err_stream.write(f"error loading feedback source: {exc}\n")
+            return 2
+
+        summary = ingest_records(
+            feedback_records,
+            config,
+            adapter_name=args.adapter,
+            source_label=source_label,
+            buffer_path=args.output,
+            seed=args.seed,
+        )
+        if args.output_format == "json":
+            out_stream.write(summary.model_dump_json(indent=2) + "\n")
+        else:
+            out_stream.write(format_ingest_summary(summary))
+        return 0
+
+    if args.command == "replay":
+        replay_items: list[FeedbackRecord | ReplayBufferEntry]
+        try:
+            if args.adapter == "replay-buffer":
+                resolved_src = (
+                    Path(args.source).expanduser()
+                    if args.source
+                    else replay_buffer_path(config)
+                )
+                if not resolved_src.is_file():
+                    err_stream.write(f"error: replay buffer file not found: {resolved_src}\n")
+                    return 2
+                source_label = str(resolved_src)
+                replay_items = list(load_replay_buffer(resolved_src))
+            elif args.adapter == "jsonl":
+                if not args.source:
+                    err_stream.write("error: --source is required when using --adapter jsonl\n")
+                    return 2
+                source_label = str(Path(args.source).expanduser())
+                replay_items = list(load_replay_requests_from_jsonl(args.source))
+            else:
+                pd_adapter = PizzaDeliveryAdapter(
+                    args.source,
+                    artifacts_dir=args.artifacts_dir,
+                )
+                source_label = str(pd_adapter.db_path)
+                replay_items = list(pd_adapter.load_records())
+        except (FileNotFoundError, ValueError, sqlite3.Error) as exc:
+            err_stream.write(f"error loading replay source: {exc}\n")
+            return 2
+
+        if args.repo:
+            replay_items = [item for item in replay_items if item.request.repo == args.repo]
+        if args.source_id:
+            replay_items = [
+                item for item in replay_items if item.request.source_id == args.source_id
+            ]
+        if args.limit is not None:
+            replay_items = replay_items[: max(0, args.limit)]
+
+        replay_config = config.model_copy(deep=True)
+        if args.model:
+            replay_config.inference.model = args.model
+        if args.shadow_model is not None:
+            replay_config.inference.shadow_model = args.shadow_model
+
+        replay_summary = run_replay(
+            replay_items,
+            replay_config,
+            adapter_name=args.adapter,
+            source_label=source_label,
+        )
+
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(
+                replay_summary.model_dump_json(indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+        if args.output_format == "json":
+            out_stream.write(replay_summary.model_dump_json(indent=2) + "\n")
+        else:
+            out_stream.write(format_replay_summary(replay_summary))
+        return 0 if replay_summary.error_count == 0 else 1
 
     err_stream.write(f"unknown command: {args.command}\n")
     return 2
